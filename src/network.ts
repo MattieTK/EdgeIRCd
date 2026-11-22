@@ -17,7 +17,6 @@ type OnlineRow = {
 	connected_at: number;
 }
 
-const SWEEP_MS = 5 * 60_000;
 /** NickServ email limits, per rolling hour. */
 const MAIL_WINDOW_MS = 3600_000;
 const MAIL_PER_ADDRESS = 5;
@@ -85,7 +84,6 @@ export class NetworkState extends DurableObject<Env> {
 		);
 		const users = this.count();
 		if (users > Number(this.getMeta("max") ?? 0)) this.setMeta("max", String(users));
-		await this.ensureAlarm();
 		return { shunned };
 	}
 
@@ -182,8 +180,7 @@ export class NetworkState extends DurableObject<Env> {
 				else stub.kill(`${XLINE_NAMES[x.type]}: ${x.reason}`, this.env.SERVER_NAME, true).catch(() => {});
 			}
 		}
-		await this.ensureAlarm();
-		return { replaced, affected };
+		return { replaced, affected }; // bans expire lazily, whenever they're checked
 	}
 
 	async delXline(type: Xline["type"], mask: string): Promise<boolean> {
@@ -217,14 +214,14 @@ export class NetworkState extends DurableObject<Env> {
 	/** Server notice to opers whose snomask includes `letter`. */
 	async snotice(letter: string, text: string): Promise<void> {
 		for (const r of this.ctx.storage.sql.exec<OnlineRow>("SELECT * FROM online WHERE oper_class IS NOT NULL AND snomask IS NOT NULL").toArray()) {
-			if (r.snomask?.includes(letter)) this.stub(r.session_id).serverNotice(text).catch(() => {});
+			if (r.snomask?.includes(letter)) this.prunePromise(r.session_id, this.stub(r.session_id).serverNotice(text));
 		}
 	}
 
 	/** GLOBOPS / LOCOPS: to every online oper. */
 	async operNotice(text: string): Promise<void> {
 		for (const r of this.ctx.storage.sql.exec<OnlineRow>("SELECT * FROM online WHERE oper_class IS NOT NULL").toArray()) {
-			this.stub(r.session_id).serverNotice(text).catch(() => {});
+			this.prunePromise(r.session_id, this.stub(r.session_id).serverNotice(text));
 		}
 	}
 
@@ -232,34 +229,37 @@ export class NetworkState extends DurableObject<Env> {
 	async wallops(prefix: string, text: string): Promise<void> {
 		const line = `:${prefix} WALLOPS :${text}`;
 		for (const r of this.ctx.storage.sql.exec<OnlineRow>("SELECT * FROM online WHERE umodes LIKE '%w%'").toArray()) {
-			this.stub(r.session_id).deliver([line]).catch(() => {});
+			this.prunePromise(r.session_id, this.stub(r.session_id).deliver([line]));
 		}
 	}
 
 	/** OperServ GLOBAL: a notice to everyone online. */
 	async globalNotice(from: string, text: string): Promise<number> {
 		const rows = this.ctx.storage.sql.exec<OnlineRow>("SELECT * FROM online").toArray();
-		for (const r of rows) this.stub(r.session_id).deliver([`:${from} NOTICE ${r.nick} :${text}`]).catch(() => {});
+		for (const r of rows) this.prunePromise(r.session_id, this.stub(r.session_id).deliver([`:${from} NOTICE ${r.nick} :${text}`]));
 		return rows.length;
 	}
 
 	// ── housekeeping ──────────────────────────────────────────────────────────
 
-	/** Drop rows for sessions that died without saying goodbye, and expire bans. */
+	// There's no periodic liveness sweep: it would wake every hibernating
+	// session every few minutes. Sessions remove themselves when they close,
+	// a session whose gateway vanished tears itself down the next time it's
+	// called (or when the gateway reports it), and any delivery that finds a
+	// session gone removes its row here.
+
+	/** Alarms scheduled by earlier versions: just expire bans, and don't reschedule. */
 	async alarm(): Promise<void> {
 		this.expireXlines();
-		const rows = this.ctx.storage.sql.exec<OnlineRow>("SELECT session_id FROM online ORDER BY connected_at LIMIT 500").toArray();
-		await Promise.all(
-			rows.map(async (r) => {
-				const alive = await this.stub(r.session_id).alive().catch(() => false);
-				if (!alive) await this.disconnect(r.session_id);
-			}),
-		);
-		await this.ctx.storage.setAlarm(Date.now() + SWEEP_MS);
 	}
 
-	private async ensureAlarm() {
-		if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + SWEEP_MS);
+	private prunePromise(sessionId: string, delivery: Promise<boolean>) {
+		delivery.then(
+			async (alive) => {
+				if (!alive) await this.disconnect(sessionId);
+			},
+			() => this.disconnect(sessionId),
+		);
 	}
 
 	private expireXlines() {

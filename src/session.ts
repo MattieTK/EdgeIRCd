@@ -17,6 +17,7 @@ import {
 	USER_SETTABLE,
 } from "./modes.ts";
 import { mailEnabled, validEmail } from "./mail.ts";
+import { KEEPALIVE } from "./gateway.ts";
 import { XLINE_NAMES } from "./network.ts";
 import {
 	CHANNELLEN,
@@ -37,7 +38,6 @@ import {
 	normalizeMask,
 	parse,
 	parseDuration,
-	readLines,
 	TOPICLEN,
 	validChannel,
 	validNick,
@@ -47,15 +47,40 @@ import {
 import { nickShard, type Presence, type WatchKind } from "./registry.ts";
 import type { Actor, MemberInfo, OnlineInfo, PrivateDelivery, SenderInfo, WhoisInfo, Xline } from "./types.ts";
 
-interface Transport {
-	send(lines: string[]): void;
-	close(): Promise<void>;
-}
-
 interface ChannelView {
 	name: string;
 	prefix: string;
 	secret: boolean;
+}
+
+/** Everything that must survive hibernation (see persist). */
+interface SessionState {
+	secure?: string;
+	realIp: string;
+	host: string;
+	nick?: string;
+	user?: string;
+	realname: string;
+	registered: boolean;
+	capNegotiating: boolean;
+	caps: string[];
+	saslBuffer: string;
+	saslMech?: string;
+	passArg?: string;
+	umodes: string[];
+	snomask: string;
+	account?: string;
+	operClass?: string;
+	operName?: string;
+	away?: string;
+	shunned: boolean;
+	channels: [string, ChannelView][];
+	watching: string[];
+	monitoring: string[];
+	silence: string[];
+	signonAt: number;
+	protectNick?: string;
+	mailSends: number;
 }
 
 interface OperBlock {
@@ -65,13 +90,9 @@ interface OperBlock {
 	mask?: string;
 }
 
-const MAX_SENDQ_BYTES = 1024 * 1024;
-const MAX_RECVQ_LINES = 200;
-const FLOOD_BURST = 20;
-const FLOOD_RATE_PER_SEC = 4;
-const PING_IDLE_MS = 90_000;
-const PING_TIMEOUT_MS = 120_000;
 const NICK_PROTECT_MS = 60_000;
+/** WHOIS idle time is saved at most this often, so chatting doesn't write storage on every message. */
+const IDLE_SAVE_MS = 60_000;
 const MAX_MAIL_PER_SESSION = 5;
 
 const SUPPORTED_CAPS = ["multi-prefix", "sasl", "server-time", "echo-message", "userhost-in-names"];
@@ -84,14 +105,18 @@ const SERVICE_ALIASES: Record<string, string> = {
 /**
  * One Durable Object per client connection.
  *
- * The Worker's TCP `connect()` handler (or WebSocket upgrade) is piped into
- * this object, which speaks the IRC protocol, keeps the user's state, hosts
- * the NickServ/OperServ front-ends, and is the address other objects deliver
- * messages to (`deliver`).
+ * It speaks the IRC protocol, keeps the user's state, hosts the
+ * NickServ/OperServ front-ends, and is the address other objects deliver
+ * messages to (`deliver`). The client's socket stays in the Worker (see
+ * src/gateway.ts), which talks to this object over a WebSocket accepted with
+ * the Hibernation API. Between events the object holds no timers or pending
+ * I/O, so it hibernates and isn't billed; its state lives in SQLite.
  */
 export class IrcSession extends DurableObject<Env> {
-	private transport?: Transport;
-	private closed = false;
+	/** Set for TLS clients (and wss:// WebSockets); shown as user mode +z and WHOIS 671. */
+	private secure?: string;
+	/** True until a gateway attaches, and again after teardown (when storage is wiped). */
+	private closed = true;
 	private realIp = "unknown";
 	private host = "unknown";
 	private nick?: string;
@@ -115,17 +140,36 @@ export class IrcSession extends DurableObject<Env> {
 	private monitoring = new Set<string>(); // MONITOR entries
 	private silence: string[] = [];
 	private signonAt = Date.now();
-	private lastActivity = Date.now();
 	private lastMessageAt = Date.now();
-	private pingSentAt = 0;
-	private tokens = FLOOD_BURST;
-	private tokensAt = Date.now();
-	private pending = 0;
-	private heartbeat?: ReturnType<typeof setInterval>;
-	private protectTimer?: ReturnType<typeof setTimeout>;
+	/** NickServ nick protection: the nick to rename when the alarm fires, unless its owner identifies. */
+	private protectNick?: string;
 	/** NickServ emails this connection has triggered (a per-connection cap on top of the account and address limits). */
 	private mailSends = 0;
+
+	// In memory only: rebuilt after hibernation.
 	private stubs = new Map<string, DurableObjectStub<IrcSession>>();
+	/** Lines waiting to go to the gateway, sent together at the end of the current turn. */
+	private outbox: string[] = [];
+	private flushQueued = false;
+	/** Client lines are handled strictly in order, even while one awaits another object. */
+	private chain: Promise<void> = Promise.resolve();
+	private saved = "";
+	private savedLastMessageAt = 0;
+
+	constructor(ctx: DurableObjectState, env: Env) {
+		super(ctx, env);
+		const sql = ctx.storage.sql;
+		sql.exec("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, last_message_at INTEGER NOT NULL)");
+		const row = sql.exec<{ data: string; last_message_at: number }>("SELECT data, last_message_at FROM state WHERE id = 1").toArray()[0];
+		if (row) {
+			this.restore(JSON.parse(row.data));
+			this.lastMessageAt = row.last_message_at;
+			this.saved = row.data;
+			this.savedLastMessageAt = row.last_message_at;
+		}
+		// The gateway's keepalive is answered without waking the object.
+		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(KEEPALIVE, KEEPALIVE));
+	}
 
 	private get id() {
 		return this.ctx.id.toString();
@@ -145,98 +189,156 @@ export class IrcSession extends DurableObject<Env> {
 
 	// ── connection entry points ───────────────────────────────────────────────
 
-	/** Called by the Worker before handing over the socket. */
-	async init(info: { remoteAddress?: string | null }): Promise<void> {
-		this.realIp = stripPort(info.remoteAddress ?? "") || "unknown";
-		this.host = await cloak(this.realIp, this.env.SERVER_NAME);
-	}
-
-	/** Raw TCP, piped in from the Worker's `connect()` handler. */
-	async connect(socket: Socket): Promise<void> {
-		const writer = socket.writable.getWriter();
-		const encoder = new TextEncoder();
-		let queued = 0;
-		this.transport = {
-			send: (lines) => {
-				const bytes = encoder.encode(lines.map((l) => `${l}\r\n`).join(""));
-				queued += bytes.byteLength;
-				if (queued > MAX_SENDQ_BYTES) {
-					void this.teardown("SendQ exceeded");
-					return;
-				}
-				writer.write(bytes).then(
-					() => (queued -= bytes.byteLength),
-					() => void this.teardown("Write error"),
-				);
-			},
-			close: async () => {
-				await writer.close().catch(() => {});
-				await socket.close().catch(() => {});
-			},
-		};
-		this.start();
-		try {
-			for await (const line of readLines(socket.readable)) {
-				await this.handleLine(line);
-				if (this.closed) break;
-			}
-			await this.teardown("Connection closed");
-		} catch (err) {
-			await this.teardown(err instanceof Error ? err.message : "Read error");
-		}
-	}
-
-	/** IRCv3 WebSocket transport (https://ircv3.net/specs/extensions/websocket). */
+	/** The gateway (src/gateway.ts) attaches with a WebSocket upgrade. */
 	async fetch(request: Request): Promise<Response> {
 		if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
 			return new Response("Expected WebSocket", { status: 426 });
 		}
-		const { 0: client, 1: ws } = new WebSocketPair();
-		ws.accept();
-		this.transport = {
-			send: (lines) => {
-				try {
-					for (const l of lines) ws.send(l);
-				} catch {
-					void this.teardown("Write error");
-				}
-			},
-			close: async () => ws.close(1000, "Closing Link"),
+		if (!this.closed || this.ctx.getWebSockets().length) return new Response("Already attached", { status: 409 });
+		this.realIp = stripPort(request.headers.get("X-Client-Address") ?? "") || "unknown";
+		this.host = await cloak(this.realIp, this.env.SERVER_NAME);
+		this.secure = request.headers.get("X-Client-Secure") || undefined;
+		this.closed = false;
+		this.signonAt = this.lastMessageAt = Date.now();
+		const { 0: gateway, 1: ws } = new WebSocketPair();
+		this.ctx.acceptWebSocket(ws);
+		this.persist();
+		return new Response(null, { status: 101, webSocket: gateway });
+	}
+
+	async webSocketMessage(_ws: WebSocket, data: string | ArrayBuffer): Promise<void> {
+		let msg: { l?: string[]; c?: string; q?: string };
+		try {
+			msg = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
+		} catch {
+			return;
+		}
+		if (msg.c) this.secure = msg.c;
+		for (const line of msg.l ?? []) this.enqueue(() => this.handleLine(line));
+		if (msg.q) {
+			const reason = msg.q;
+			this.enqueue(() => this.teardown(reason));
+		}
+		await this.chain;
+		this.persist();
+	}
+
+	async webSocketClose(): Promise<void> {
+		await this.teardown("Connection closed");
+	}
+
+	async webSocketError(): Promise<void> {
+		await this.teardown("Connection error");
+	}
+
+	/** The gateway lost its WebSocket to this object without a goodbye (e.g. the object was reset). */
+	async detached(): Promise<void> {
+		if (!this.closed && !this.ctx.getWebSockets().length) await this.teardown("Connection lost");
+	}
+
+	/** NickServ nick protection: rename a user who didn't identify in time. */
+	async alarm(): Promise<void> {
+		const nick = this.protectNick;
+		this.protectNick = undefined;
+		if (this.connected() && nick && this.nick === nick && !(this.account && fold(this.account) === fold(nick))) {
+			const guest = `Guest${Math.floor(10000 + Math.random() * 89999)}`;
+			this.svc("NickServ", `Your nickname is now being changed to ${guest}`);
+			await this.changeNick(guest, true);
+		}
+		this.persist();
+	}
+
+	private enqueue(task: () => Promise<void>) {
+		this.chain = this.chain.then(task).catch((err) => console.error("session task failed", err));
+	}
+
+	/**
+	 * Whether the client is still attached. A session whose gateway vanished
+	 * without a goodbye (its object was reset) tears itself down here, the
+	 * next time anyone asks: that's what replaces a periodic liveness sweep.
+	 */
+	private connected(): boolean {
+		if (this.closed) return false;
+		if (this.ctx.getWebSockets().length) return true;
+		void this.teardown("Connection lost");
+		return false;
+	}
+
+	// ── persistence ───────────────────────────────────────────────────────────
+
+	private snapshot(): SessionState {
+		return {
+			secure: this.secure, realIp: this.realIp, host: this.host, nick: this.nick, user: this.user, realname: this.realname,
+			registered: this.registered, capNegotiating: this.capNegotiating, caps: [...this.caps], saslBuffer: this.saslBuffer,
+			saslMech: this.saslMech, passArg: this.passArg, umodes: [...this.umodes], snomask: this.snomask, account: this.account,
+			operClass: this.operClass, operName: this.operName, away: this.away, shunned: this.shunned,
+			channels: [...this.channels], watching: [...this.watching], monitoring: [...this.monitoring], silence: this.silence,
+			signonAt: this.signonAt, protectNick: this.protectNick, mailSends: this.mailSends,
 		};
-		let chain = Promise.resolve();
-		ws.addEventListener("message", (ev) => {
-			const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer);
-			for (const line of data.split(/\r?\n/)) {
-				if (!line) continue;
-				if (++this.pending > MAX_RECVQ_LINES) {
-					void this.teardown("Excess Flood");
-					return;
-				}
-				chain = chain.then(() => this.handleLine(line)).finally(() => this.pending--);
-			}
-		});
-		ws.addEventListener("close", () => void this.teardown("Connection closed"));
-		ws.addEventListener("error", () => void this.teardown("Connection error"));
-		this.start();
-		const protocol = request.headers.get("Sec-WebSocket-Protocol")?.split(",").map((p) => p.trim());
-		const headers = new Headers();
-		if (protocol?.includes("text.ircv3.net")) headers.set("Sec-WebSocket-Protocol", "text.ircv3.net");
-		return new Response(null, { status: 101, webSocket: client, headers });
+	}
+
+	private restore(s: SessionState) {
+		this.closed = false;
+		this.secure = s.secure;
+		this.realIp = s.realIp;
+		this.host = s.host;
+		this.nick = s.nick;
+		this.user = s.user;
+		this.realname = s.realname;
+		this.registered = s.registered;
+		this.capNegotiating = s.capNegotiating;
+		this.caps = new Set(s.caps);
+		this.saslBuffer = s.saslBuffer;
+		this.saslMech = s.saslMech;
+		this.passArg = s.passArg;
+		this.umodes = new Set(s.umodes);
+		this.snomask = s.snomask;
+		this.account = s.account;
+		this.operClass = s.operClass;
+		this.operName = s.operName;
+		this.away = s.away;
+		this.shunned = s.shunned;
+		this.channels = new Map(s.channels);
+		this.watching = new Set(s.watching);
+		this.monitoring = new Set(s.monitoring);
+		this.silence = s.silence;
+		this.signonAt = s.signonAt;
+		this.protectNick = s.protectNick;
+		this.mailSends = s.mailSends;
+	}
+
+	/** Save state if it changed, so it survives hibernation. Cheap when nothing changed. */
+	private persist() {
+		if (this.closed) return;
+		const data = JSON.stringify(this.snapshot());
+		if (data === this.saved && this.lastMessageAt - this.savedLastMessageAt < IDLE_SAVE_MS) return;
+		this.ctx.storage.sql.exec(
+			"INSERT OR REPLACE INTO state (id, data, last_message_at) VALUES (1, ?, ?)",
+			data, this.lastMessageAt,
+		);
+		this.saved = data;
+		this.savedLastMessageAt = this.lastMessageAt;
 	}
 
 	// ── RPC API (called by channels, registries, the network and other sessions)
 
-	/** Write lines to this client. Returns false if the connection is gone. */
-	async deliver(lines: string[], channelMessage = false): Promise<boolean> {
-		if (!this.transport || this.closed) return false;
-		if (channelMessage && this.umodes.has("d")) return true; // deaf
+	/**
+	 * Write lines to this client. Returns false if the connection is gone.
+	 * `channelMessage` marks channel PRIVMSG/NOTICE lines (all of them, or per
+	 * line when a channel batches several), which deaf users (+d) don't get.
+	 */
+	async deliver(lines: string[], channelMessage: boolean | boolean[] = false): Promise<boolean> {
+		if (!this.connected()) return false;
+		if (this.umodes.has("d")) {
+			lines = Array.isArray(channelMessage) ? lines.filter((_, i) => !channelMessage[i]) : channelMessage ? [] : lines;
+		}
 		this.emit(lines);
 		return true;
 	}
 
 	/** A private PRIVMSG/NOTICE. Applies +D, +R, +T and SILENCE. */
 	async deliverPrivate(line: string, sender: SenderInfo, privmsg: boolean, ctcp: boolean): Promise<PrivateDelivery> {
-		if (!this.transport || this.closed) return { delivered: false };
+		if (!this.connected()) return { delivered: false };
 		const senderNick = sender.prefix.split("!")[0];
 		const refuse = (code: string, text: string) => ({
 			delivered: true,
@@ -255,26 +357,27 @@ export class IrcSession extends DurableObject<Env> {
 
 	/** Liveness probe used by the nick registry to reclaim stale nicks. */
 	async holdsNick(folded: string): Promise<boolean> {
-		return !this.closed && !!this.transport && !!this.nick && fold(this.nick) === folded;
+		return this.connected() && !!this.nick && fold(this.nick) === folded;
 	}
 
 	async alive(): Promise<boolean> {
-		return !this.closed && !!this.transport;
+		return this.connected();
 	}
 
 	/** Called by a channel after this user was kicked. */
 	async channelGone(foldedChannel: string): Promise<void> {
-		this.channels.delete(foldedChannel);
+		if (this.channels.delete(foldedChannel)) this.persist();
 	}
 
 	/** Called by a channel when this user's rank, or the channel's secrecy, changes. */
 	async channelState(foldedChannel: string, patch: Partial<ChannelView>): Promise<void> {
 		const v = this.channels.get(foldedChannel);
 		if (v) Object.assign(v, patch);
+		this.persist();
 	}
 
 	async whois(requester?: { prefix: string; oper: boolean }): Promise<WhoisInfo | null> {
-		if (!this.registered || this.closed || !this.nick) return null;
+		if (!this.registered || !this.connected() || !this.nick) return null;
 		if (requester && this.umodes.has("W") && requester.prefix.split("!")[0] !== this.nick)
 			this.serverNoticeNow(`${requester.prefix} did a /WHOIS on you.`);
 		return {
@@ -289,14 +392,17 @@ export class IrcSession extends DurableObject<Env> {
 			operClass: this.operClass,
 			operName: this.operName,
 			umodes: this.umodeString(),
+			secure: this.secure,
 			signonAt: this.signonAt,
 			idleSeconds: Math.floor((Date.now() - this.lastMessageAt) / 1000),
 			sessionId: this.id,
 		};
 	}
 
-	async serverNotice(text: string): Promise<void> {
+	async serverNotice(text: string): Promise<boolean> {
+		if (!this.connected()) return false;
 		this.serverNoticeNow(text);
+		return true;
 	}
 
 	/** KILL, G-line enforcement and NickServ GHOST. */
@@ -308,11 +414,12 @@ export class IrcSession extends DurableObject<Env> {
 
 	async setShun(on: boolean): Promise<void> {
 		this.shunned = on;
+		this.persist();
 	}
 
 	/** WATCH/MONITOR presence notification from a nick registry shard. */
 	async watchEvent(kind: WatchKind, online: boolean, p: Presence): Promise<boolean> {
-		if (this.closed || !this.transport) return false;
+		if (!this.connected()) return false;
 		if (kind === "watch") {
 			this.num(online ? "600" : "601", p.nick, p.user || "*", p.host || "*", String(p.signonAt), online ? "logged online" : "logged offline");
 		} else {
@@ -323,7 +430,13 @@ export class IrcSession extends DurableObject<Env> {
 
 	/** SAJOIN, SAPART, SANICK, CHGHOST, CHGIDENT, CHGNAME. Returns an error message or null. */
 	async force(op: "join" | "part" | "nick" | "host" | "ident" | "name", args: string[], by: string): Promise<string | null> {
-		if (!this.registered || this.closed) return "User is not connected";
+		const err = await this.applyForce(op, args, by);
+		this.persist();
+		return err;
+	}
+
+	private async applyForce(op: "join" | "part" | "nick" | "host" | "ident" | "name", args: string[], by: string): Promise<string | null> {
+		if (!this.registered || !this.connected()) return "User is not connected";
 		switch (op) {
 			case "join":
 				for (const name of args[0].split(",")) {
@@ -361,23 +474,11 @@ export class IrcSession extends DurableObject<Env> {
 
 	// ── lifecycle ─────────────────────────────────────────────────────────────
 
-	private start() {
-		this.heartbeat = setInterval(() => {
-			const now = Date.now();
-			if (this.pingSentAt) {
-				if (now - this.pingSentAt > PING_TIMEOUT_MS) void this.teardown("Ping timeout");
-			} else if (now - this.lastActivity > PING_IDLE_MS) {
-				this.pingSentAt = now;
-				this.send(fmt(undefined, "PING", this.server));
-			}
-		}, 15_000);
-	}
-
 	private async teardown(reason: string) {
 		if (this.closed) return;
+		this.flush();
 		this.closed = true;
-		if (this.heartbeat) clearInterval(this.heartbeat);
-		if (this.protectTimer) clearTimeout(this.protectTimer);
+		this.protectNick = undefined;
 
 		const nick = this.nick;
 		const chans = [...this.channels.keys()];
@@ -402,23 +503,51 @@ export class IrcSession extends DurableObject<Env> {
 				.release(nick, this.id, this.registered ? { user: this.user ?? "", host: this.host, realname: this.realname } : undefined)
 				.catch(() => {});
 		}
-		try {
-			this.transport?.send([fmt(undefined, "ERROR", `Closing Link: ${this.host} (${reason})`)]);
-			await this.transport?.close();
-		} catch {
-			// already gone
+		for (const ws of this.ctx.getWebSockets()) {
+			try {
+				ws.send(JSON.stringify({ l: [fmt(undefined, "ERROR", `Closing Link: ${this.host} (${reason})`)], b: 1 }));
+				ws.close(1000, "Closing Link");
+			} catch {
+				// already gone
+			}
 		}
+		// The session is over: free its storage (it's never reused; new connections get new objects).
+		await this.ctx.storage.deleteAlarm();
+		await this.ctx.storage.deleteAll();
 	}
 
 	// ── output helpers ────────────────────────────────────────────────────────
 
 	private emit(lines: string[]) {
-		if (!this.transport || this.closed || !lines.length) return;
+		if (this.closed || !lines.length) return;
 		if (this.caps.has("server-time")) {
 			const tag = `@time=${new Date().toISOString()} `;
 			lines = lines.map((l) => (l.startsWith("@") ? l : tag + l));
 		}
-		this.transport.send(lines);
+		this.outbox.push(...lines);
+		if (!this.flushQueued) {
+			// Everything written in this turn goes to the gateway as one message.
+			this.flushQueued = true;
+			queueMicrotask(() => this.flush());
+		}
+	}
+
+	private flush() {
+		this.flushQueued = false;
+		if (!this.outbox.length) return;
+		const lines = this.outbox;
+		this.outbox = [];
+		this.toGateway({ l: lines });
+	}
+
+	private toGateway(msg: object) {
+		for (const ws of this.ctx.getWebSockets()) {
+			try {
+				ws.send(JSON.stringify(msg));
+			} catch {
+				// closed; webSocketClose tears the session down
+			}
+		}
 	}
 
 	private send(...lines: string[]) {
@@ -450,26 +579,12 @@ export class IrcSession extends DurableObject<Env> {
 
 	// ── input ─────────────────────────────────────────────────────────────────
 
-	private async throttle() {
-		if (this.operClass) return; // opers are exempt from flood limits
-		const now = Date.now();
-		this.tokens = Math.min(FLOOD_BURST, this.tokens + ((now - this.tokensAt) / 1000) * FLOOD_RATE_PER_SEC);
-		this.tokensAt = now;
-		if (this.tokens < 1) {
-			await scheduler.wait(((1 - this.tokens) / FLOOD_RATE_PER_SEC) * 1000);
-			this.tokens = 1;
-			this.tokensAt = Date.now();
-		}
-		this.tokens -= 1;
-	}
+	// Flood control, PING/PONG keepalive and ping timeouts happen in the gateway.
 
 	private async handleLine(line: string) {
 		if (this.closed) return;
 		const msg = parse(line.slice(0, 8191));
 		if (!msg) return;
-		this.lastActivity = Date.now();
-		await this.throttle();
-		if (this.closed) return;
 
 		if (!this.registered && !PRE_REGISTRATION.includes(msg.command)) {
 			this.num("451", "You have not registered");
@@ -508,8 +623,7 @@ export class IrcSession extends DurableObject<Env> {
 				return this.onUser(p);
 			case "PING":
 				return this.send(fmt(this.server, "PONG", this.server, p[0] ?? ""));
-			case "PONG":
-				this.pingSentAt = 0;
+			case "PONG": // answered by the gateway
 				return;
 			case "QUIT":
 				return this.teardown(p[0] ? `Quit: ${clean(p[0])}` : "Client Quit");
@@ -773,6 +887,7 @@ export class IrcSession extends DurableObject<Env> {
 		if (this.registered || this.capNegotiating || !this.nick || !this.user) return;
 		this.registered = true;
 		for (const m of DEFAULT_UMODES) this.umodes.add(m);
+		if (this.secure) this.umodes.add("z");
 		if (this.account && fold(this.account) === fold(this.nick)) this.umodes.add("r");
 
 		const { ban, shunned } = await this.network.register(this.id, this.onlineInfo());
@@ -891,7 +1006,7 @@ export class IrcSession extends DurableObject<Env> {
 		}
 		const oldPrefix = this.nick ? this.prefix : undefined;
 		this.nick = newNick;
-		if (this.protectTimer) clearTimeout(this.protectTimer);
+		await this.stopNickProtection();
 
 		if (!this.registered) {
 			if (old && !caseOnly) void nickShard(this.env, old).release(old, this.id).catch(() => {});
@@ -933,19 +1048,21 @@ export class IrcSession extends DurableObject<Env> {
 		if (!(await this.env.ACCOUNTS.getByName(fold(nick)).exists())) return;
 		this.svc("NickServ", "This nickname is registered and protected. If it is your nick, type /msg NickServ IDENTIFY <password>.");
 		this.svc("NickServ", `Otherwise, please choose a different nick. If you do not change within ${NICK_PROTECT_MS / 1000} seconds, I will change it for you.`);
-		if (this.protectTimer) clearTimeout(this.protectTimer);
-		this.protectTimer = setTimeout(() => {
-			if (this.closed || this.nick !== nick || (this.account && fold(this.account) === fold(nick))) return;
-			const guest = `Guest${Math.floor(10000 + Math.random() * 89999)}`;
-			this.svc("NickServ", `Your nickname is now being changed to ${guest}`);
-			void this.changeNick(guest, true);
-		}, NICK_PROTECT_MS);
+		// An alarm rather than a timer, so the object can hibernate while it waits.
+		this.protectNick = nick;
+		await this.ctx.storage.setAlarm(Date.now() + NICK_PROTECT_MS);
+	}
+
+	private async stopNickProtection() {
+		if (!this.protectNick) return;
+		this.protectNick = undefined;
+		await this.ctx.storage.deleteAlarm();
 	}
 
 	private async login(account: string) {
 		this.account = account;
 		this.num("900", this.nick ? this.prefix : "*", account, `You are now logged in as ${account}`);
-		if (this.protectTimer && this.nick && fold(this.nick) === fold(account)) clearTimeout(this.protectTimer);
+		if (this.nick && fold(this.nick) === fold(account)) await this.stopNickProtection();
 		if (this.registered) {
 			this.syncRegisteredMode();
 			this.syncMember({ account });
@@ -1356,6 +1473,27 @@ export class IrcSession extends DurableObject<Env> {
 		switch (cmd) {
 			case "HELP":
 				return HELP.OPERSERV.forEach(say);
+			case "CERT": {
+				const certs = this.env.CERTS.getByName("global");
+				const sub = (args[0] ?? "STATUS").toUpperCase();
+				if (sub === "RENEW") {
+					if (!hasPriv(this.operClass, "operserv")) return say("Access denied. Only network administrators may renew the certificate.");
+					say("Requesting a certificate. This usually takes under a minute...");
+					this.snotice("s", `${this.nick} requested a TLS certificate renewal`);
+					return say(await certs.maintain(true));
+				}
+				if (sub !== "STATUS") return say("Syntax: CERT [STATUS|RENEW]");
+				const s = await certs.status();
+				say(`TLS certificate for ${s.hostname}:`);
+				if (s.notAfter) {
+					say(`  Valid ${new Date(s.notBefore!).toUTCString()} until ${new Date(s.notAfter).toUTCString()}`);
+					say(`  Issued ${new Date(s.issuedAt!).toUTCString()}; renews after ${new Date(s.renewAt!).toUTCString()}`);
+				} else say("  No certificate yet. TLS connections are refused until one is issued.");
+				if (s.running) say("  A request is running now.");
+				if (s.lastError) say(`  Last error: ${s.lastError}`);
+				for (const l of s.log) say(`  ${l}`);
+				return;
+			}
 			case "OPER": {
 				const sub = (args[0] ?? "LIST").toUpperCase();
 				if (sub === "LIST") {
@@ -1430,6 +1568,7 @@ export class IrcSession extends DurableObject<Env> {
 		}
 		this.operClass = operClass;
 		this.operName = name;
+		this.toGateway({ o: 1 }); // opers are exempt from flood control
 		this.snomask = DEFAULT_SNOMASK;
 		const added = ["o", "s", "w"].filter((m) => !this.umodes.has(m));
 		for (const m of added) this.umodes.add(m);
@@ -1446,6 +1585,7 @@ export class IrcSession extends DurableObject<Env> {
 		this.snotice("o", `${this.nick} is no longer an IRC operator`);
 		this.operClass = undefined;
 		this.operName = undefined;
+		this.toGateway({ o: 0 });
 		this.syncMember({ operClass: "", unkickable: false, hideOper: false });
 		void this.network.update(this.id, { operClass: "", umodes: this.umodeString(), snomask: "" }).catch(() => {});
 	}
@@ -1587,6 +1727,7 @@ export class IrcSession extends DurableObject<Env> {
 		if (info.umodes.includes("B")) this.num("335", n, `is a *Bot* on ${this.env.NETWORK_NAME}`);
 		if (info.away) this.num("301", n, info.away);
 		if (info.account) this.num("330", n, info.account, "is logged in as");
+		if (info.secure) this.num("671", n, self || see ? `is using a Secure Connection [${info.secure}]` : "is using a Secure Connection");
 		if (!info.umodes.includes("I") || see || self)
 			this.num("317", n, String(info.idleSeconds), String(Math.floor(info.signonAt / 1000)), "seconds idle, signon time");
 		this.num("318", n, "End of /WHOIS list.");

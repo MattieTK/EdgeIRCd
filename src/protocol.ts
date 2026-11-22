@@ -135,11 +135,14 @@ export function chunkWords(words: string[], budget = 400): string[] {
 	return out;
 }
 
-/** Incrementally split a byte stream into lines. */
-export async function* readLines(
+/**
+ * Incrementally split a byte stream into lines, yielding every complete line
+ * from each read together (so one network read becomes one batch).
+ */
+export async function* readLineBatches(
 	stream: ReadableStream<Uint8Array>,
 	maxLine = 16 * 1024,
-): AsyncGenerator<string> {
+): AsyncGenerator<string[]> {
 	const reader = stream.getReader();
 	const decoder = new TextDecoder();
 	let buf = "";
@@ -148,16 +151,14 @@ export async function* readLines(
 			const { value, done } = await reader.read();
 			if (done) break;
 			buf += decoder.decode(value, { stream: true });
-			let nl: number;
-			while ((nl = buf.indexOf("\n")) !== -1) {
-				const line = buf.slice(0, nl).replace(/\r$/, "");
-				buf = buf.slice(nl + 1);
-				if (line) yield line;
-			}
+			const parts = buf.split("\n");
+			buf = parts.pop()!;
+			const lines = parts.map((l) => l.replace(/\r$/, "")).filter(Boolean);
+			if (lines.length) yield lines;
 			if (buf.length > maxLine) throw new Error("Line too long");
 		}
 		const tail = (buf + decoder.decode()).replace(/\r$/, "");
-		if (tail) yield tail;
+		if (tail) yield [tail];
 	} finally {
 		reader.releaseLock();
 	}

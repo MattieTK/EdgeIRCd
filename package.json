@@ -9,7 +9,8 @@
 		"typecheck": "cf workers types && tsc",
 		"smoke": "node scripts/smoke.mjs 127.0.0.1 6667 http://127.0.0.1:5173",
 		"test:features": "node scripts/features.mjs 127.0.0.1 6667",
-		"test:email": "node scripts/email.mjs 127.0.0.1 6667"
+		"test:email": "node scripts/email.mjs 127.0.0.1 6667",
+		"test:gateway": "node scripts/gateway.mjs 127.0.0.1 6667"
 	},
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "beta",

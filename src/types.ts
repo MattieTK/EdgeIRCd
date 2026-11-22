@@ -54,6 +54,8 @@ export interface WhoisInfo {
 	operClass?: string;
 	operName?: string;
 	umodes: string;
+	/** Cipher description for TLS clients. */
+	secure?: string;
 	signonAt: number;
 	idleSeconds: number;
 	sessionId: string;

@@ -91,6 +91,9 @@ interface ModeOptions {
 	asServer?: boolean;
 }
 
+/** Batching window for deliveries in a busy channel. */
+const COALESCE_MS = 50;
+
 const LIST_NUMERICS: Record<ListType, { item: string; end: string; endText: string }> = {
 	b: { item: "367", end: "368", endText: "End of channel ban list" },
 	e: { item: "348", end: "349", endText: "End of channel exception list" },
@@ -110,6 +113,11 @@ export class IrcChannel extends DurableObject<Env> {
 	private meta: Meta = { ...DEFAULT_META };
 	private sessionStubs = new Map<string, DurableObjectStub<IrcSession>>();
 	private directoryTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Lines waiting for each member's session, sent as one deliver() call per recipient. */
+	private outbox = new Map<string, { lines: string[]; channelMessage: boolean[] }>();
+	private flushTimer: ReturnType<typeof setTimeout> | undefined;
+	private flushQueued = false;
+	private lastFlush = 0;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -218,6 +226,7 @@ export class IrcChannel extends DurableObject<Env> {
 
 	/** A member changed nick. Returns the other members so the session can notify each once. */
 	async rename(sessionId: string, newNick: string): Promise<PeersResult> {
+		this.flush(); // earlier lines from this user must arrive before the session's NICK line
 		const m = this.members.get(sessionId);
 		if (!m) return { peers: [] };
 		m.nick = newNick;
@@ -227,6 +236,7 @@ export class IrcChannel extends DurableObject<Env> {
 
 	/** A member disconnected. Returns the other members so the session can notify each once. */
 	async quit(sessionId: string): Promise<PeersResult> {
+		this.flush(); // likewise for QUIT
 		if (!this.members.has(sessionId)) return { peers: [] };
 		const peers = this.peersOf(sessionId);
 		this.removeMember(sessionId);
@@ -864,13 +874,44 @@ export class IrcChannel extends DurableObject<Env> {
 		for (const [id, m] of this.members) if (id !== exceptSessionId && rankLevel(m.ranks) >= minLevel) this.send(id, [line]);
 	}
 
+	/**
+	 * Queue lines for a member. Each deliver() is a billed request, so lines for
+	 * the same recipient are batched: everything from the current turn goes at
+	 * once, and when the channel is busy (a flush within the last
+	 * COALESCE_MS), the next flush waits out the rest of that window.
+	 */
 	private send(id: string, lines: string[], channelMessage = false) {
-		this.stub(id)
-			.deliver(lines, channelMessage)
-			.then(
-				(alive) => !alive && this.prune(id),
-				() => this.prune(id),
-			);
+		let box = this.outbox.get(id);
+		if (!box) this.outbox.set(id, (box = { lines: [], channelMessage: [] }));
+		for (const l of lines) {
+			box.lines.push(l);
+			box.channelMessage.push(channelMessage);
+		}
+		if (this.flushQueued) return;
+		this.flushQueued = true;
+		const wait = this.lastFlush + COALESCE_MS - Date.now();
+		if (wait <= 0) queueMicrotask(() => this.flush());
+		else this.flushTimer = setTimeout(() => this.flush(), wait);
+	}
+
+	/** Send every queued line now. Calls on the same stub arrive in order. */
+	private flush() {
+		if (this.flushTimer) clearTimeout(this.flushTimer);
+		this.flushTimer = undefined;
+		this.flushQueued = false;
+		if (!this.outbox.size) return;
+		this.lastFlush = Date.now();
+		const boxes = this.outbox;
+		this.outbox = new Map();
+		for (const [id, box] of boxes) {
+			const flags = box.channelMessage.every(Boolean) ? true : box.channelMessage.some(Boolean) ? box.channelMessage : false;
+			this.stub(id)
+				.deliver(box.lines, flags)
+				.then(
+					(alive) => !alive && this.prune(id),
+					() => this.prune(id),
+				);
+		}
 	}
 
 	private prune(sessionId: string) {

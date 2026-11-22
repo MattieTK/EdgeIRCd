@@ -206,6 +206,7 @@ export const HELP: Record<string, string[]> = {
 		"  OPER LIST                       list oper grants",
 		"  GLOBAL <message>                notice to every connected user",
 		"  STATS                           network statistics",
+		"  CERT [STATUS|RENEW]             TLS certificate status, or force a renewal (netadmin only)",
 		`Classes: ${Object.keys(OPER_CLASSES).join(", ")}`,
 	],
 };
