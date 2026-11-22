@@ -1,0 +1,23 @@
+{
+	"name": "edgeircd",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "cf dev",
+		"build": "cf build",
+		"deploy": "cf deploy",
+		"typecheck": "cf workers types && tsc",
+		"smoke": "node scripts/smoke.mjs 127.0.0.1 6667 http://127.0.0.1:5173",
+		"test:features": "node scripts/features.mjs 127.0.0.1 6667",
+		"test:email": "node scripts/email.mjs 127.0.0.1 6667"
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "beta",
+		"cf": "^1.0.0-beta.23",
+		"typescript": "^7.0.2",
+		"vite": "^8.3.0"
+	},
+	"description": "EdgeIRCd: a scalable IRC server on Cloudflare Workers, where each connection and each channel is a Durable Object",
+	"license": "MIT",
+	"version": "0.1.0"
+}

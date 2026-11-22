@@ -1,0 +1,1834 @@
+import { DurableObject } from "cloudflare:workers";
+import { type MailResult, safeEqual } from "./accounts.ts";
+import { helpTopic, HELP } from "./help.ts";
+import {
+	CHANMODE_FLAGS,
+	DEFAULT_SNOMASK,
+	DEFAULT_UMODES,
+	hasPriv,
+	Level,
+	levelOfPrefix,
+	OPER_CLASSES,
+	OPER_SETTABLE,
+	type OperPriv,
+	RANK_PREFIXES,
+	RESERVED_NICKS,
+	SNOMASK_HELP,
+	USER_SETTABLE,
+} from "./modes.ts";
+import { mailEnabled, validEmail } from "./mail.ts";
+import { XLINE_NAMES } from "./network.ts";
+import {
+	CHANNELLEN,
+	clean,
+	fmt,
+	fold,
+	formatDuration,
+	isChannel,
+	isCtcp,
+	MAX_CHANNELS_PER_USER,
+	MAX_LIST_ENTRIES,
+	MAX_MODES,
+	MAX_SILENCE,
+	MAX_TARGETS,
+	MAX_WATCH,
+	matchMask,
+	NICKLEN,
+	normalizeMask,
+	parse,
+	parseDuration,
+	readLines,
+	TOPICLEN,
+	validChannel,
+	validNick,
+	VERSION,
+	type IrcMessage,
+} from "./protocol.ts";
+import { nickShard, type Presence, type WatchKind } from "./registry.ts";
+import type { Actor, MemberInfo, OnlineInfo, PrivateDelivery, SenderInfo, WhoisInfo, Xline } from "./types.ts";
+
+interface Transport {
+	send(lines: string[]): void;
+	close(): Promise<void>;
+}
+
+interface ChannelView {
+	name: string;
+	prefix: string;
+	secret: boolean;
+}
+
+interface OperBlock {
+	name: string;
+	password: string;
+	class: string;
+	mask?: string;
+}
+
+const MAX_SENDQ_BYTES = 1024 * 1024;
+const MAX_RECVQ_LINES = 200;
+const FLOOD_BURST = 20;
+const FLOOD_RATE_PER_SEC = 4;
+const PING_IDLE_MS = 90_000;
+const PING_TIMEOUT_MS = 120_000;
+const NICK_PROTECT_MS = 60_000;
+const MAX_MAIL_PER_SESSION = 5;
+
+const SUPPORTED_CAPS = ["multi-prefix", "sasl", "server-time", "echo-message", "userhost-in-names"];
+const SHUN_ALLOWED = ["PING", "PONG", "QUIT", "PART", "ADMIN"];
+const PRE_REGISTRATION = ["CAP", "NICK", "USER", "PASS", "PING", "PONG", "QUIT", "AUTHENTICATE"];
+const SERVICE_ALIASES: Record<string, string> = {
+	NS: "NickServ", NICKSERV: "NickServ", CS: "ChanServ", CHANSERV: "ChanServ", OS: "OperServ", OPERSERV: "OperServ",
+};
+
+/**
+ * One Durable Object per client connection.
+ *
+ * The Worker's TCP `connect()` handler (or WebSocket upgrade) is piped into
+ * this object, which speaks the IRC protocol, keeps the user's state, hosts
+ * the NickServ/OperServ front-ends, and is the address other objects deliver
+ * messages to (`deliver`).
+ */
+export class IrcSession extends DurableObject<Env> {
+	private transport?: Transport;
+	private closed = false;
+	private realIp = "unknown";
+	private host = "unknown";
+	private nick?: string;
+	private user?: string;
+	private realname = "";
+	private registered = false;
+	private capNegotiating = false;
+	private caps = new Set<string>();
+	private saslBuffer = "";
+	private saslMech?: string;
+	private passArg?: string;
+	private umodes = new Set<string>();
+	private snomask = "";
+	private account?: string;
+	private operClass?: string;
+	private operName?: string;
+	private away?: string;
+	private shunned = false;
+	private channels = new Map<string, ChannelView>(); // folded -> view
+	private watching = new Set<string>(); // WATCH entries (display form)
+	private monitoring = new Set<string>(); // MONITOR entries
+	private silence: string[] = [];
+	private signonAt = Date.now();
+	private lastActivity = Date.now();
+	private lastMessageAt = Date.now();
+	private pingSentAt = 0;
+	private tokens = FLOOD_BURST;
+	private tokensAt = Date.now();
+	private pending = 0;
+	private heartbeat?: ReturnType<typeof setInterval>;
+	private protectTimer?: ReturnType<typeof setTimeout>;
+	/** NickServ emails this connection has triggered (a per-connection cap on top of the account and address limits). */
+	private mailSends = 0;
+	private stubs = new Map<string, DurableObjectStub<IrcSession>>();
+
+	private get id() {
+		return this.ctx.id.toString();
+	}
+	private get server() {
+		return this.env.SERVER_NAME;
+	}
+	private get me() {
+		return this.nick ?? "*";
+	}
+	private get prefix() {
+		return `${this.nick}!${this.user}@${this.host}`;
+	}
+	private get network() {
+		return this.env.NETWORK.getByName("global");
+	}
+
+	// ── connection entry points ───────────────────────────────────────────────
+
+	/** Called by the Worker before handing over the socket. */
+	async init(info: { remoteAddress?: string | null }): Promise<void> {
+		this.realIp = stripPort(info.remoteAddress ?? "") || "unknown";
+		this.host = await cloak(this.realIp, this.env.SERVER_NAME);
+	}
+
+	/** Raw TCP, piped in from the Worker's `connect()` handler. */
+	async connect(socket: Socket): Promise<void> {
+		const writer = socket.writable.getWriter();
+		const encoder = new TextEncoder();
+		let queued = 0;
+		this.transport = {
+			send: (lines) => {
+				const bytes = encoder.encode(lines.map((l) => `${l}\r\n`).join(""));
+				queued += bytes.byteLength;
+				if (queued > MAX_SENDQ_BYTES) {
+					void this.teardown("SendQ exceeded");
+					return;
+				}
+				writer.write(bytes).then(
+					() => (queued -= bytes.byteLength),
+					() => void this.teardown("Write error"),
+				);
+			},
+			close: async () => {
+				await writer.close().catch(() => {});
+				await socket.close().catch(() => {});
+			},
+		};
+		this.start();
+		try {
+			for await (const line of readLines(socket.readable)) {
+				await this.handleLine(line);
+				if (this.closed) break;
+			}
+			await this.teardown("Connection closed");
+		} catch (err) {
+			await this.teardown(err instanceof Error ? err.message : "Read error");
+		}
+	}
+
+	/** IRCv3 WebSocket transport (https://ircv3.net/specs/extensions/websocket). */
+	async fetch(request: Request): Promise<Response> {
+		if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+			return new Response("Expected WebSocket", { status: 426 });
+		}
+		const { 0: client, 1: ws } = new WebSocketPair();
+		ws.accept();
+		this.transport = {
+			send: (lines) => {
+				try {
+					for (const l of lines) ws.send(l);
+				} catch {
+					void this.teardown("Write error");
+				}
+			},
+			close: async () => ws.close(1000, "Closing Link"),
+		};
+		let chain = Promise.resolve();
+		ws.addEventListener("message", (ev) => {
+			const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer);
+			for (const line of data.split(/\r?\n/)) {
+				if (!line) continue;
+				if (++this.pending > MAX_RECVQ_LINES) {
+					void this.teardown("Excess Flood");
+					return;
+				}
+				chain = chain.then(() => this.handleLine(line)).finally(() => this.pending--);
+			}
+		});
+		ws.addEventListener("close", () => void this.teardown("Connection closed"));
+		ws.addEventListener("error", () => void this.teardown("Connection error"));
+		this.start();
+		const protocol = request.headers.get("Sec-WebSocket-Protocol")?.split(",").map((p) => p.trim());
+		const headers = new Headers();
+		if (protocol?.includes("text.ircv3.net")) headers.set("Sec-WebSocket-Protocol", "text.ircv3.net");
+		return new Response(null, { status: 101, webSocket: client, headers });
+	}
+
+	// ── RPC API (called by channels, registries, the network and other sessions)
+
+	/** Write lines to this client. Returns false if the connection is gone. */
+	async deliver(lines: string[], channelMessage = false): Promise<boolean> {
+		if (!this.transport || this.closed) return false;
+		if (channelMessage && this.umodes.has("d")) return true; // deaf
+		this.emit(lines);
+		return true;
+	}
+
+	/** A private PRIVMSG/NOTICE. Applies +D, +R, +T and SILENCE. */
+	async deliverPrivate(line: string, sender: SenderInfo, privmsg: boolean, ctcp: boolean): Promise<PrivateDelivery> {
+		if (!this.transport || this.closed) return { delivered: false };
+		const senderNick = sender.prefix.split("!")[0];
+		const refuse = (code: string, text: string) => ({
+			delivered: true,
+			error: privmsg ? fmt(this.server, code, senderNick, this.me, text) : undefined,
+		});
+		if (!sender.oper) {
+			if (this.umodes.has("D")) return refuse("531", "You cannot send messages to this user (+D)");
+			if (this.umodes.has("R") && !sender.account)
+				return refuse("531", "You must identify to a registered nick to private message this user");
+			if (ctcp && this.umodes.has("T")) return refuse("492", "User does not accept CTCPs (+T)");
+			if (this.silence.some((m) => matchMask(m, sender.prefix))) return { delivered: true };
+		}
+		this.emit([line]);
+		return { delivered: true, away: privmsg ? this.away : undefined };
+	}
+
+	/** Liveness probe used by the nick registry to reclaim stale nicks. */
+	async holdsNick(folded: string): Promise<boolean> {
+		return !this.closed && !!this.transport && !!this.nick && fold(this.nick) === folded;
+	}
+
+	async alive(): Promise<boolean> {
+		return !this.closed && !!this.transport;
+	}
+
+	/** Called by a channel after this user was kicked. */
+	async channelGone(foldedChannel: string): Promise<void> {
+		this.channels.delete(foldedChannel);
+	}
+
+	/** Called by a channel when this user's rank, or the channel's secrecy, changes. */
+	async channelState(foldedChannel: string, patch: Partial<ChannelView>): Promise<void> {
+		const v = this.channels.get(foldedChannel);
+		if (v) Object.assign(v, patch);
+	}
+
+	async whois(requester?: { prefix: string; oper: boolean }): Promise<WhoisInfo | null> {
+		if (!this.registered || this.closed || !this.nick) return null;
+		if (requester && this.umodes.has("W") && requester.prefix.split("!")[0] !== this.nick)
+			this.serverNoticeNow(`${requester.prefix} did a /WHOIS on you.`);
+		return {
+			nick: this.nick,
+			user: this.user ?? "",
+			host: this.host,
+			realHost: this.realIp,
+			realname: this.realname,
+			channels: [...this.channels.values()],
+			away: this.away,
+			account: this.account,
+			operClass: this.operClass,
+			operName: this.operName,
+			umodes: this.umodeString(),
+			signonAt: this.signonAt,
+			idleSeconds: Math.floor((Date.now() - this.lastMessageAt) / 1000),
+			sessionId: this.id,
+		};
+	}
+
+	async serverNotice(text: string): Promise<void> {
+		this.serverNoticeNow(text);
+	}
+
+	/** KILL, G-line enforcement and NickServ GHOST. */
+	async kill(reason: string, by: string, banned = false): Promise<void> {
+		if (this.closed) return;
+		if (banned) this.num("465", `You are banned from this network: ${reason}`);
+		await this.teardown(banned ? reason : `Killed (${by} (${reason}))`);
+	}
+
+	async setShun(on: boolean): Promise<void> {
+		this.shunned = on;
+	}
+
+	/** WATCH/MONITOR presence notification from a nick registry shard. */
+	async watchEvent(kind: WatchKind, online: boolean, p: Presence): Promise<boolean> {
+		if (this.closed || !this.transport) return false;
+		if (kind === "watch") {
+			this.num(online ? "600" : "601", p.nick, p.user || "*", p.host || "*", String(p.signonAt), online ? "logged online" : "logged offline");
+		} else {
+			this.num(online ? "730" : "731", online ? `${p.nick}!${p.user}@${p.host}` : p.nick);
+		}
+		return true;
+	}
+
+	/** SAJOIN, SAPART, SANICK, CHGHOST, CHGIDENT, CHGNAME. Returns an error message or null. */
+	async force(op: "join" | "part" | "nick" | "host" | "ident" | "name", args: string[], by: string): Promise<string | null> {
+		if (!this.registered || this.closed) return "User is not connected";
+		switch (op) {
+			case "join":
+				for (const name of args[0].split(",")) {
+					if (!validChannel(name)) continue;
+					const f = fold(name);
+					if (this.channels.has(f)) continue;
+					const res = await this.channel(f).join(this.actor(), name, undefined, true);
+					if (res.ok) this.channels.set(f, { name, prefix: rankSymbol(res.ranks), secret: !!res.secret });
+					this.send(...res.lines);
+				}
+				this.serverNoticeNow(`You were forced to join ${args[0]}`);
+				return null;
+			case "part":
+				await this.onPart(args[0], args[1] ?? `Forced by ${by}`);
+				return null;
+			case "nick": {
+				const err = await this.changeNick(args[0], true);
+				return err ?? null;
+			}
+			case "host":
+				this.host = args[0];
+				this.num("396", this.host, "is now your displayed host");
+				break;
+			case "ident":
+				this.user = args[0];
+				break;
+			case "name":
+				this.realname = args[0];
+				break;
+		}
+		this.syncMember({ host: this.host, user: this.user, realname: this.realname });
+		void this.network.update(this.id, { host: this.host, user: this.user, realname: this.realname }).catch(() => {});
+		return null;
+	}
+
+	// ── lifecycle ─────────────────────────────────────────────────────────────
+
+	private start() {
+		this.heartbeat = setInterval(() => {
+			const now = Date.now();
+			if (this.pingSentAt) {
+				if (now - this.pingSentAt > PING_TIMEOUT_MS) void this.teardown("Ping timeout");
+			} else if (now - this.lastActivity > PING_IDLE_MS) {
+				this.pingSentAt = now;
+				this.send(fmt(undefined, "PING", this.server));
+			}
+		}, 15_000);
+	}
+
+	private async teardown(reason: string) {
+		if (this.closed) return;
+		this.closed = true;
+		if (this.heartbeat) clearInterval(this.heartbeat);
+		if (this.protectTimer) clearTimeout(this.protectTimer);
+
+		const nick = this.nick;
+		const chans = [...this.channels.keys()];
+		this.channels.clear();
+
+		if (this.registered && nick) {
+			// Tell every peer exactly once, even if we share several channels.
+			const peers = new Set<string>();
+			const results = await Promise.allSettled(chans.map((c) => this.channel(c).quit(this.id)));
+			for (const r of results) if (r.status === "fulfilled") r.value.peers.forEach((p) => peers.add(p));
+			const quitLine = fmt(this.prefix, "QUIT", reason);
+			await Promise.allSettled([...peers].map((p) => this.session(p).deliver([quitLine])));
+			await Promise.allSettled([
+				this.network.disconnect(this.id),
+				...[...this.watching].map((n) => nickShard(this.env, n).watch(n, this.id, "watch", false)),
+				...[...this.monitoring].map((n) => nickShard(this.env, n).watch(n, this.id, "monitor", false)),
+			]);
+			this.snotice("c", `Client exiting: ${nick} (${this.user}@${this.host}) [${this.realIp}] (${reason})`);
+		}
+		if (nick) {
+			await nickShard(this.env, nick)
+				.release(nick, this.id, this.registered ? { user: this.user ?? "", host: this.host, realname: this.realname } : undefined)
+				.catch(() => {});
+		}
+		try {
+			this.transport?.send([fmt(undefined, "ERROR", `Closing Link: ${this.host} (${reason})`)]);
+			await this.transport?.close();
+		} catch {
+			// already gone
+		}
+	}
+
+	// ── output helpers ────────────────────────────────────────────────────────
+
+	private emit(lines: string[]) {
+		if (!this.transport || this.closed || !lines.length) return;
+		if (this.caps.has("server-time")) {
+			const tag = `@time=${new Date().toISOString()} `;
+			lines = lines.map((l) => (l.startsWith("@") ? l : tag + l));
+		}
+		this.transport.send(lines);
+	}
+
+	private send(...lines: string[]) {
+		this.emit(lines);
+	}
+
+	private num(code: string, ...params: string[]) {
+		this.send(fmt(this.server, code, this.me, ...params));
+	}
+
+	private serverNoticeNow(text: string) {
+		this.send(fmt(this.server, "NOTICE", this.me, `*** ${text}`));
+	}
+
+	private svc(service: string, text: string) {
+		this.send(fmt(`${service}!services@${this.server}`, "NOTICE", this.me, text));
+	}
+
+	private snotice(letter: string, text: string) {
+		void this.network.snotice(letter, text).catch(() => {});
+	}
+
+	private helpLines(topic: string, lines: string[]) {
+		const t = topic.toUpperCase();
+		this.num("704", t, lines[0] ?? "");
+		for (const l of lines.slice(1)) this.num("705", t, l || " ");
+		this.num("706", t, "End of /HELP");
+	}
+
+	// ── input ─────────────────────────────────────────────────────────────────
+
+	private async throttle() {
+		if (this.operClass) return; // opers are exempt from flood limits
+		const now = Date.now();
+		this.tokens = Math.min(FLOOD_BURST, this.tokens + ((now - this.tokensAt) / 1000) * FLOOD_RATE_PER_SEC);
+		this.tokensAt = now;
+		if (this.tokens < 1) {
+			await scheduler.wait(((1 - this.tokens) / FLOOD_RATE_PER_SEC) * 1000);
+			this.tokens = 1;
+			this.tokensAt = Date.now();
+		}
+		this.tokens -= 1;
+	}
+
+	private async handleLine(line: string) {
+		if (this.closed) return;
+		const msg = parse(line.slice(0, 8191));
+		if (!msg) return;
+		this.lastActivity = Date.now();
+		await this.throttle();
+		if (this.closed) return;
+
+		if (!this.registered && !PRE_REGISTRATION.includes(msg.command)) {
+			this.num("451", "You have not registered");
+			return;
+		}
+		if (this.shunned && !SHUN_ALLOWED.includes(msg.command)) return;
+		try {
+			await this.dispatch(msg);
+		} catch (err) {
+			console.error("command failed", msg.command, err);
+			this.send(fmt(this.server, "NOTICE", this.me, `Internal error handling ${msg.command}`));
+		}
+	}
+
+	private async dispatch(msg: IrcMessage) {
+		const p = msg.params;
+		const need = (n: number) => {
+			if (p.length >= n) return true;
+			this.num("461", msg.command, "Not enough parameters");
+			return false;
+		};
+		switch (msg.command) {
+			// registration
+			case "CAP":
+				return this.onCap(p);
+			case "AUTHENTICATE":
+				return this.onAuthenticate(p[0]);
+			case "PASS":
+				if (this.registered) return this.num("462", "You may not reregister");
+				this.passArg = p[0];
+				return;
+			case "NICK":
+				await this.changeNick(p[0]);
+				return;
+			case "USER":
+				return this.onUser(p);
+			case "PING":
+				return this.send(fmt(this.server, "PONG", this.server, p[0] ?? ""));
+			case "PONG":
+				this.pingSentAt = 0;
+				return;
+			case "QUIT":
+				return this.teardown(p[0] ? `Quit: ${clean(p[0])}` : "Client Quit");
+
+			// channels
+			case "JOIN":
+				return need(1) && this.onJoin(p[0], p[1]);
+			case "PART":
+				return need(1) && this.onPart(p[0], p[1] ?? "");
+			case "CYCLE":
+				if (!need(1)) return;
+				for (const name of p[0].split(",")) {
+					if (!this.channels.has(fold(name))) {
+						this.num("442", name, "You're not on that channel");
+						continue;
+					}
+					await this.onPart(name, "Cycling");
+					await this.onJoin(name, undefined);
+				}
+				return;
+			case "TOPIC":
+				return need(1) && this.onTopic(p[0], p[1]);
+			case "NAMES":
+				return this.onNames(p[0]);
+			case "KICK":
+				return need(2) && this.onKick(p[0], p[1], p[2] ?? "");
+			case "INVITE":
+				return need(2) && this.onInvite(p[0], p[1]);
+			case "KNOCK":
+				if (!need(1)) return;
+				return this.send(...(await this.channel(fold(p[0])).knock(this.actor(), p[0], p[1] ?? "")).lines);
+			case "LIST":
+				return this.onList(p[0]);
+			case "MODE":
+				return need(1) && this.onMode(p[0], p[1], p.slice(2));
+
+			// messaging
+			case "PRIVMSG":
+			case "NOTICE":
+				return this.onMessage(msg.command, p[0], p[1]);
+			case "NS":
+			case "NICKSERV":
+			case "CS":
+			case "CHANSERV":
+			case "OS":
+			case "OPERSERV":
+				return this.onService(SERVICE_ALIASES[msg.command], p.join(" "));
+
+			// queries
+			case "WHO":
+				return this.onWho(p[0]);
+			case "WHOIS":
+				return need(1) && this.onWhois(p[p.length - 1]);
+			case "WHOWAS":
+				return need(1) && this.onWhowas(p[0]);
+			case "USERHOST":
+				return need(1) && this.onUserhost(p.slice(0, 5));
+			case "ISON":
+				return this.onIson(p.join(" ").split(" ").filter(Boolean));
+			case "WATCH":
+				return this.onWatch(p.join(" ").split(" ").filter(Boolean));
+			case "MONITOR":
+				return need(1) && this.onMonitor(p[0], p[1]);
+			case "SILENCE":
+				return this.onSilence(p[0]);
+			case "AWAY":
+				this.away = p[0] ? clean(p[0]).slice(0, 307) : undefined;
+				this.syncMember({ away: this.away ?? "" });
+				return this.away ? this.num("306", "You have been marked as being away") : this.num("305", "You are no longer marked as being away");
+			case "SETNAME":
+				if (!need(1)) return;
+				this.realname = clean(p[0]).slice(0, 100);
+				this.syncMember({ realname: this.realname });
+				void this.network.update(this.id, { realname: this.realname }).catch(() => {});
+				return this.serverNoticeNow(`Your "real name" is now set to be ${this.realname} - you have to set it manually to undo it`);
+
+			// server info
+			case "HELP":
+			case "HELPOP": {
+				const lines = helpTopic(p[0]);
+				if (!lines) return this.num("524", p[0] ?? "", "No help available on this topic");
+				return this.helpLines(p[0] ?? "index", lines);
+			}
+			case "MOTD":
+				return this.sendMotd();
+			case "LUSERS":
+				return this.sendLusers();
+			case "VERSION":
+				return this.num("351", VERSION, this.server, "Cloudflare Workers + Durable Objects");
+			case "TIME":
+				return this.num("391", this.server, new Date().toUTCString());
+			case "ADMIN":
+				this.num("256", this.server, "Administrative info");
+				for (const [i, l] of this.env.ADMIN_INFO.split("\n").entries()) this.num(i === 0 ? "257" : i === 1 ? "258" : "259", l);
+				return;
+			case "INFO":
+				for (const l of [
+					`${VERSION}: an IRC server built on Cloudflare Workers and Durable Objects.`,
+					"Every connection and every channel is its own Durable Object.",
+				])
+					this.num("371", l);
+				return this.num("374", "End of /INFO list.");
+			case "LINKS":
+				this.num("364", this.server, this.server, `0 ${this.env.NETWORK_NAME} on Cloudflare's network`);
+				return this.num("365", "*", "End of /LINKS list.");
+			case "MAP": {
+				const l = await this.network.lusers();
+				this.num("006", `${this.server} (${l.users}) [distributed across Cloudflare's network]`);
+				return this.num("007", "End of /MAP");
+			}
+			case "RULES":
+				this.num("308", `- ${this.server} Server Rules -`);
+				for (const l of this.env.RULES.split("\n")) this.num("232", `- ${l}`);
+				return this.num("309", "End of RULES command.");
+			case "STATS":
+				return this.onStats(p[0]);
+			case "USERS":
+				return this.num("446", "USERS has been disabled");
+
+			// operator
+			case "OPER":
+				return need(2) && this.onOper(p[0], p[1]);
+			case "KILL":
+				return need(2) && this.priv("kill") && this.onKill(p[0], p.slice(1).join(" "));
+			case "WALLOPS":
+				if (!need(1) || !this.priv("wallops")) return;
+				return void this.network.wallops(this.prefix, clean(p.join(" "))).catch(() => {});
+			case "GLOBOPS":
+			case "LOCOPS":
+				if (!need(1) || !this.priv("globops")) return;
+				return void this.network.operNotice(`Global -- from ${this.nick}: ${clean(p.join(" "))}`).catch(() => {});
+			case "GLINE":
+			case "KLINE":
+			case "ZLINE":
+			case "GZLINE":
+			case "SHUN":
+			case "QLINE":
+				return this.priv("tkl") && this.onXline(msg.command, p);
+			case "SAJOIN":
+				return need(2) && this.priv("sa") && this.onForce("join", "SAJOIN", p[0], [p[1]]);
+			case "SAPART":
+				return need(2) && this.priv("sa") && this.onForce("part", "SAPART", p[0], [p[1], p[2] ?? ""]);
+			case "SANICK":
+				return need(2) && this.priv("sa") && this.onForce("nick", "SANICK", p[0], [p[1]]);
+			case "SAMODE":
+				if (!need(2) || !this.priv("sa")) return;
+				if (!isChannel(p[0])) return this.num("403", p[0], "No such channel");
+				this.snotice("e", `${this.nick} used SAMODE ${p.join(" ")}`);
+				return this.send(...(await this.channel(fold(p[0])).mode(this.actor(), p[0], p[1], p.slice(2), { asServer: true, source: this.server })).lines);
+			case "CHGHOST":
+				return need(2) && this.priv("chg") && this.onForce("host", "CHGHOST", p[0], [p[1]]);
+			case "CHGIDENT":
+				return need(2) && this.priv("chg") && this.onForce("ident", "CHGIDENT", p[0], [p[1]]);
+			case "CHGNAME":
+				return need(2) && this.priv("chg") && this.onForce("name", "CHGNAME", p[0], [p.slice(1).join(" ")]);
+			case "SETHOST":
+				return need(1) && this.priv("chg") && this.force("host", [p[0]], this.me).then(() => {});
+			case "SETIDENT":
+				return need(1) && this.priv("chg") && this.force("ident", [p[0]], this.me).then(() => {});
+			case "USERIP": {
+				if (!need(1) || !this.priv("see")) return;
+				const replies = await Promise.all(
+					p.slice(0, 5).map(async (n) => {
+						const w = await this.lookupWhois(n);
+						return w ? `${w.nick}${w.operClass ? "*" : ""}=${w.away ? "-" : "+"}${w.user}@${w.realHost}` : null;
+					}),
+				);
+				return this.num("340", replies.filter(Boolean).join(" "));
+			}
+			case "REHASH":
+				if (!this.priv("kill")) return;
+				this.num("382", "cloudflare.config.ts", "Rehashing");
+				return this.serverNoticeNow("Configuration is deployed with the Worker; oper credentials are re-read on every OPER.");
+			case "DIE":
+			case "RESTART":
+				if (!this.priv("operserv")) return;
+				return this.serverNoticeNow("There is no single server to stop: this network runs across Cloudflare's network.");
+			default:
+				return this.num("421", msg.command, "Unknown command");
+		}
+	}
+
+	/** Check an oper privilege, replying 481 if missing. */
+	private priv(p: OperPriv): boolean {
+		if (hasPriv(this.operClass, p)) return true;
+		this.num("481", "Permission Denied - You do not have the correct IRC operator privileges");
+		return false;
+	}
+
+	// ── registration ──────────────────────────────────────────────────────────
+
+	private async onCap(p: string[]) {
+		const sub = (p[0] ?? "").toUpperCase();
+		const ls = (version302: boolean) => SUPPORTED_CAPS.map((c) => (c === "sasl" && version302 ? "sasl=PLAIN" : c)).join(" ");
+		switch (sub) {
+			case "LS":
+				if (!this.registered) this.capNegotiating = true;
+				return this.send(fmt(this.server, "CAP", this.me, "LS", ls(Number(p[1] ?? 0) >= 302)));
+			case "LIST":
+				return this.send(fmt(this.server, "CAP", this.me, "LIST", [...this.caps].join(" ")));
+			case "REQ": {
+				if (!this.registered) this.capNegotiating = true;
+				const wanted = (p[1] ?? "").split(" ").filter(Boolean);
+				const ok = wanted.every((c) => SUPPORTED_CAPS.includes(c.replace(/^-/, "")));
+				if (!ok) return this.send(fmt(this.server, "CAP", this.me, "NAK", p[1] ?? ""));
+				for (const c of wanted) c.startsWith("-") ? this.caps.delete(c.slice(1)) : this.caps.add(c);
+				return this.send(fmt(this.server, "CAP", this.me, "ACK", p[1] ?? ""));
+			}
+			case "END":
+				this.capNegotiating = false;
+				return this.maybeRegister();
+			default:
+				return this.num("410", sub, "Invalid CAP command");
+		}
+	}
+
+	/** SASL PLAIN (https://ircv3.net/specs/extensions/sasl-3.1). */
+	private async onAuthenticate(arg: string | undefined) {
+		if (!this.caps.has("sasl")) return;
+		if (this.account) return this.num("907", "You have already authenticated using SASL");
+		if (arg === "*") {
+			this.saslMech = undefined;
+			this.saslBuffer = "";
+			return this.num("906", "SASL authentication aborted");
+		}
+		if (!this.saslMech) {
+			if (arg?.toUpperCase() !== "PLAIN") {
+				this.num("908", "PLAIN", "are available SASL mechanisms");
+				return this.num("904", "SASL authentication failed");
+			}
+			this.saslMech = "PLAIN";
+			return this.send("AUTHENTICATE +");
+		}
+		if (arg && arg !== "+") this.saslBuffer += arg;
+		if (arg && arg.length === 400) return; // more chunks follow
+		const buffer = this.saslBuffer;
+		this.saslMech = undefined;
+		this.saslBuffer = "";
+		let decoded: string;
+		try {
+			decoded = atob(buffer);
+		} catch {
+			return this.num("904", "SASL authentication failed");
+		}
+		const [, authcid = "", password = ""] = decoded.split("\0");
+		const res = await this.env.ACCOUNTS.getByName(fold(authcid)).verify(password);
+		if (!res.ok || !res.name) return this.num("904", "SASL authentication failed");
+		await this.login(res.name);
+		this.num("903", "SASL authentication successful");
+	}
+
+	private async onUser(p: string[]) {
+		if (this.registered) return this.num("462", "You may not reregister");
+		if (p.length < 4) return this.num("461", "USER", "Not enough parameters");
+		this.user = "~" + (p[0].replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 10) || "user");
+		this.realname = clean(p[3]).slice(0, 100);
+		await this.maybeRegister();
+	}
+
+	private async maybeRegister() {
+		if (this.registered || this.capNegotiating || !this.nick || !this.user) return;
+		this.registered = true;
+		for (const m of DEFAULT_UMODES) this.umodes.add(m);
+		if (this.account && fold(this.account) === fold(this.nick)) this.umodes.add("r");
+
+		const { ban, shunned } = await this.network.register(this.id, this.onlineInfo());
+		if (ban) {
+			this.registered = false;
+			this.num("465", `You are banned from this network: ${ban.reason}`);
+			return this.teardown(`${XLINE_NAMES[ban.type]}: ${ban.reason}`);
+		}
+		this.shunned = shunned;
+
+		const s = this.server;
+		const n = this.nick;
+		this.send(
+			fmt(s, "001", n, `Welcome to the ${this.env.NETWORK_NAME} IRC Network ${this.prefix}`),
+			fmt(s, "002", n, `Your host is ${s}, running version ${VERSION}`),
+			fmt(s, "003", n, "This server runs on Cloudflare's network, one Durable Object per channel"),
+			fmt(s, "004", n, s, VERSION, "BDHIRSTWdiopqrswxz", "CIKMNOPQRSTVabcehiklmnopqrstv", "IabehkloqvT"),
+			fmt(
+				s, "005", n,
+				"AWAYLEN=307", "CASEMAPPING=rfc1459", `CHANLIMIT=#:${MAX_CHANNELS_PER_USER}`, `CHANMODES=beI,k,l,${CHANMODE_FLAGS}r`,
+				`CHANNELLEN=${CHANNELLEN}`, "CHANTYPES=#", "DEAF=d", "ELIST=MU", "EXCEPTS=e", "EXTBAN=~,arq", "INVEX=I", "KICKLEN=307",
+				"KNOCK", "are supported by this server",
+			),
+			fmt(
+				s, "005", n,
+				`MAXLIST=beI:${MAX_LIST_ENTRIES}`, `MAXTARGETS=${MAX_TARGETS}`, `MODES=${MAX_MODES}`, `MONITOR=${MAX_WATCH}`,
+				`NETWORK=${this.env.NETWORK_NAME}`, `NICKLEN=${NICKLEN}`, "PREFIX=(qaohv)~&@%+", "SAFELIST", `SILENCE=${MAX_SILENCE}`,
+				`STATUSMSG=${RANK_PREFIXES}`, `TOPICLEN=${TOPICLEN}`, "USERIP", `WATCH=${MAX_WATCH}`,
+				"are supported by this server",
+			),
+		);
+		await this.sendLusers();
+		this.sendMotd();
+		this.send(fmt(this.prefix, "MODE", n, `+${this.umodeString()}`));
+
+		void nickShard(this.env, n).announce(n, this.id, this.user ?? "", this.host).catch(() => {});
+		this.snotice("c", `Client connecting: ${n} (${this.user}@${this.host}) [${this.realIp}]`);
+
+		// PASS account:password (or PASS password for the current nick) logs in to NickServ.
+		if (this.passArg && !this.account) {
+			const [acct, pw] = this.passArg.includes(":") ? this.passArg.split(/:(.*)/s) : [n, this.passArg];
+			const res = await this.env.ACCOUNTS.getByName(fold(acct)).verify(pw ?? "");
+			if (res.ok && res.name) await this.login(res.name);
+			else this.svc("NickServ", `PASS login failed: ${res.error ?? "invalid credentials"}`);
+		}
+		this.passArg = undefined;
+		await this.checkNickProtection();
+	}
+
+	private onlineInfo(): OnlineInfo {
+		return {
+			nick: this.me,
+			user: this.user ?? "",
+			host: this.host,
+			ip: this.realIp,
+			realname: this.realname,
+			umodes: this.umodeString(),
+			operClass: this.operClass,
+			snomask: this.umodes.has("s") ? this.snomask : undefined,
+			account: this.account,
+		};
+	}
+
+	private async sendLusers() {
+		const [l, d] = await Promise.all([
+			this.network.lusers().catch(() => ({ users: 0, invisible: 0, opers: 0, max: 0, bootAt: Date.now() })),
+			this.env.DIRECTORY.getByName("global").stats().catch(() => ({ channels: 0 })),
+		]);
+		this.num("251", `There are ${l.users - l.invisible} users and ${l.invisible} invisible on 1 servers`);
+		this.num("252", String(l.opers), "operator(s) online");
+		this.num("254", String(d.channels), "channels formed");
+		this.num("255", `I have ${l.users} clients and 1 servers`);
+		this.num("265", String(l.users), String(l.max), `Current local users ${l.users}, max ${l.max}`);
+		this.num("266", String(l.users), String(l.max), `Current global users ${l.users}, max ${l.max}`);
+	}
+
+	private sendMotd() {
+		this.num("375", `- ${this.server} Message of the day -`);
+		for (const l of this.env.MOTD.split("\n")) this.num("372", `- ${l}`);
+		this.num("376", "End of /MOTD command.");
+	}
+
+	// ── nicks and accounts ────────────────────────────────────────────────────
+
+	/** Handles NICK (and SANICK when forced). Returns an error message on failure. */
+	private async changeNick(newNick: string | undefined, forced = false): Promise<string | undefined> {
+		const err = (code: string, ...params: string[]) => {
+			this.num(code, ...params);
+			return params[params.length - 1];
+		};
+		if (!newNick) return err("431", "No nickname given");
+		newNick = newNick.slice(0, NICKLEN);
+		if (!validNick(newNick)) return err("432", newNick, "Erroneous Nickname");
+		if (RESERVED_NICKS.includes(fold(newNick))) return err("432", newNick, "Erroneous Nickname: Reserved for network services");
+		if (this.nick === newNick) return;
+		if (!forced && !this.operClass) {
+			const q = await this.network.checkNick(newNick).catch(() => null);
+			if (q) {
+				this.snotice("G", `Forbidding Q-lined nick ${newNick} from ${this.prefix}`);
+				return err("432", newNick, `Erroneous Nickname: ${q.reason}`);
+			}
+		}
+		if (this.registered && !forced) {
+			const refusals = await Promise.all([...this.channels.keys()].map((c) => this.channel(c).nickChangeAllowed(this.id)));
+			const refusal = refusals.find(Boolean);
+			if (refusal) return err("447", refusal);
+		}
+		const old = this.nick;
+		const caseOnly = old !== undefined && fold(old) === fold(newNick);
+		if (!(await nickShard(this.env, newNick).claim(newNick, this.id)) && !caseOnly) {
+			return err("433", newNick, "Nickname is already in use.");
+		}
+		if (this.closed) {
+			await nickShard(this.env, newNick).release(newNick, this.id);
+			return "Disconnected";
+		}
+		const oldPrefix = this.nick ? this.prefix : undefined;
+		this.nick = newNick;
+		if (this.protectTimer) clearTimeout(this.protectTimer);
+
+		if (!this.registered) {
+			if (old && !caseOnly) void nickShard(this.env, old).release(old, this.id).catch(() => {});
+			await this.maybeRegister();
+			return;
+		}
+
+		const line = fmt(oldPrefix, "NICK", newNick);
+		const peers = new Set<string>();
+		const results = await Promise.allSettled([...this.channels.keys()].map((c) => this.channel(c).rename(this.id, newNick!)));
+		for (const r of results) if (r.status === "fulfilled") r.value.peers.forEach((p) => peers.add(p));
+		this.send(line);
+		for (const p of peers) this.session(p).deliver([line]).catch(() => {});
+
+		if (old && !caseOnly)
+			void nickShard(this.env, old).release(old, this.id, { user: this.user ?? "", host: this.host, realname: this.realname }).catch(() => {});
+		void nickShard(this.env, newNick).announce(newNick, this.id, this.user ?? "", this.host).catch(() => {});
+		void this.network.update(this.id, { nick: newNick }).catch(() => {});
+		this.snotice("n", `${old} (${this.user}@${this.host}) has changed their nickname to ${newNick}`);
+		this.syncRegisteredMode();
+		await this.checkNickProtection();
+	}
+
+	/** +r means "identified to the nick you are using". */
+	private syncRegisteredMode() {
+		const should = !!this.account && !!this.nick && fold(this.account) === fold(this.nick);
+		if (should === this.umodes.has("r")) return;
+		if (should) this.umodes.add("r");
+		else this.umodes.delete("r");
+		if (this.registered) this.send(fmt(this.server, "MODE", this.me, should ? "+r" : "-r"));
+		void this.network.update(this.id, { umodes: this.umodeString() }).catch(() => {});
+	}
+
+	/** NickServ protection: rename users who take a registered nick without identifying. */
+	private async checkNickProtection() {
+		const nick = this.nick;
+		if (!nick || !this.registered) return;
+		if (this.account && fold(this.account) === fold(nick)) return;
+		if (!(await this.env.ACCOUNTS.getByName(fold(nick)).exists())) return;
+		this.svc("NickServ", "This nickname is registered and protected. If it is your nick, type /msg NickServ IDENTIFY <password>.");
+		this.svc("NickServ", `Otherwise, please choose a different nick. If you do not change within ${NICK_PROTECT_MS / 1000} seconds, I will change it for you.`);
+		if (this.protectTimer) clearTimeout(this.protectTimer);
+		this.protectTimer = setTimeout(() => {
+			if (this.closed || this.nick !== nick || (this.account && fold(this.account) === fold(nick))) return;
+			const guest = `Guest${Math.floor(10000 + Math.random() * 89999)}`;
+			this.svc("NickServ", `Your nickname is now being changed to ${guest}`);
+			void this.changeNick(guest, true);
+		}, NICK_PROTECT_MS);
+	}
+
+	private async login(account: string) {
+		this.account = account;
+		this.num("900", this.nick ? this.prefix : "*", account, `You are now logged in as ${account}`);
+		if (this.protectTimer && this.nick && fold(this.nick) === fold(account)) clearTimeout(this.protectTimer);
+		if (this.registered) {
+			this.syncRegisteredMode();
+			this.syncMember({ account });
+			void this.network.update(this.id, { account }).catch(() => {});
+		}
+		void this.env.ACCOUNTS.getByName(fold(account)).touch().catch(() => {});
+	}
+
+	private async logout() {
+		this.account = undefined;
+		this.num("901", this.prefix, "You are now logged out");
+		this.syncRegisteredMode();
+		this.syncMember({ account: "" });
+		void this.network.update(this.id, { account: "" }).catch(() => {});
+	}
+
+	// ── channels ──────────────────────────────────────────────────────────────
+
+	private async onJoin(target: string, keys: string | undefined) {
+		if (target === "0") {
+			for (const v of [...this.channels.values()]) await this.onPart(v.name, "Left all channels");
+			return;
+		}
+		const keyList = (keys ?? "").split(",");
+		await Promise.all(
+			target.split(",").map(async (name, i) => {
+				if (!validChannel(name)) return this.num("403", name, "No such channel");
+				const f = fold(name);
+				if (this.channels.has(f)) return;
+				if (this.channels.size >= MAX_CHANNELS_PER_USER) return this.num("405", name, "You have joined too many channels");
+				const res = await this.channel(f).join(this.actor(), name, keyList[i] || undefined);
+				if (res.ok) this.channels.set(f, { name, prefix: rankSymbol(res.ranks), secret: !!res.secret });
+				this.send(...res.lines);
+			}),
+		);
+	}
+
+	private async onPart(target: string, reason: string) {
+		for (const name of target.split(",")) {
+			const f = fold(name);
+			const res = await this.channel(f).part(this.id, this.me, name, reason);
+			this.channels.delete(f);
+			this.send(...res.lines);
+		}
+	}
+
+	private async onTopic(name: string, topic: string | undefined) {
+		this.send(...(await this.channel(fold(name)).topic(this.actor(), name, topic)).lines);
+	}
+
+	private async onNames(target: string | undefined) {
+		if (!target) return this.num("366", "*", "End of /NAMES list.");
+		for (const name of target.split(",")) this.send(...(await this.channel(fold(name)).names(this.actor(), name)));
+	}
+
+	private async onKick(chans: string, nicks: string, reason: string) {
+		for (const chan of chans.split(",")) {
+			for (const nick of nicks.split(",")) {
+				this.send(...(await this.channel(fold(chan)).kick(this.actor(), chan, nick, reason)).lines);
+			}
+		}
+	}
+
+	private async onInvite(nick: string, chan: string) {
+		const sid = await nickShard(this.env, nick).lookup(nick);
+		if (!sid) return this.num("401", nick, "No such nick/channel");
+		const res = await this.channel(fold(chan)).invite(this.actor(), chan, nick);
+		this.send(...res.lines);
+		if (res.ok) await this.session(sid).deliver([fmt(this.prefix, "INVITE", nick, chan)]).catch(() => {});
+	}
+
+	private async onList(filter: string | undefined) {
+		const channels = await this.env.DIRECTORY.getByName("global").list();
+		const see = hasPriv(this.operClass, "see");
+		const filters = (filter ?? "").split(",").filter(Boolean);
+		this.num("321", "Channel", "Users  Name");
+		for (const c of channels) {
+			if (c.secret && !see && !this.channels.has(fold(c.name))) continue;
+			const pass = filters.every((f) => {
+				if (f.startsWith(">")) return c.users > Number(f.slice(1));
+				if (f.startsWith("<")) return c.users < Number(f.slice(1));
+				return matchMask(f, c.name);
+			});
+			if (!pass) continue;
+			const modes = c.modes ? `[+${c.modes}] ` : "";
+			this.num("322", c.name, String(c.users), modes + c.topic);
+		}
+		this.num("323", "End of /LIST");
+	}
+
+	private async onMode(target: string, modes: string | undefined, args: string[]) {
+		if (isChannel(target)) {
+			return this.send(...(await this.channel(fold(target)).mode(this.actor(), target, modes, args)).lines);
+		}
+		if (fold(target) !== fold(this.me)) {
+			const exists = await nickShard(this.env, target).lookup(target);
+			return exists ? this.num("502", "Can't change mode for other users") : this.num("401", target, "No such nick/channel");
+		}
+		if (modes === undefined) return this.num("221", `+${this.umodeString()}`);
+		await this.applyUserModes(modes, args);
+	}
+
+	private async applyUserModes(modes: string, args: string[]) {
+		let sign = "+";
+		let added = "";
+		let removed = "";
+		let argi = 0;
+		let snomaskChanged = false;
+		for (const ch of modes) {
+			if (ch === "+" || ch === "-") {
+				sign = ch;
+				continue;
+			}
+			const adding = sign === "+";
+			if (ch === "o") {
+				if (adding) continue; // only via OPER
+				if (this.operClass) {
+					this.deoper();
+					removed += "o";
+				}
+				continue;
+			}
+			if (ch === "s") {
+				if (!this.operClass) {
+					this.num("481", "Permission Denied - Only IRC operators may receive server notices");
+					continue;
+				}
+				if (adding) {
+					const mask = args[argi]?.match(/^[+-]/) ? args[argi++] : undefined;
+					this.snomask = mask ? applySnomask(this.snomask || "", mask) : this.snomask || DEFAULT_SNOMASK;
+					if (!this.umodes.has("s")) {
+						this.umodes.add("s");
+						added += "s";
+					}
+				} else if (this.umodes.delete("s")) removed += "s";
+				snomaskChanged = true;
+				continue;
+			}
+			const userOk = USER_SETTABLE.includes(ch);
+			const operOk = OPER_SETTABLE.includes(ch) && !!this.operClass;
+			if (!userOk && !operOk) {
+				if (OPER_SETTABLE.includes(ch)) this.num("481", `Permission Denied - Mode ${ch} is for IRC operators only`);
+				else if (!"xrSz".includes(ch)) this.num("501", "Unknown MODE flag");
+				continue;
+			}
+			if (adding && !this.umodes.has(ch)) {
+				this.umodes.add(ch);
+				added += ch;
+			} else if (!adding && this.umodes.has(ch)) {
+				this.umodes.delete(ch);
+				removed += ch;
+			}
+		}
+		if (added || removed) {
+			this.send(fmt(this.prefix, "MODE", this.me, (added ? `+${added}` : "") + (removed ? `-${removed}` : "")));
+			void this.network.update(this.id, { umodes: this.umodeString(), snomask: this.umodes.has("s") ? this.snomask : "" }).catch(() => {});
+			this.syncMember({ unkickable: this.umodes.has("q"), hideOper: this.umodes.has("H") });
+		}
+		if (snomaskChanged && this.umodes.has("s")) {
+			this.num("008", `+${this.snomask}`, "Server notice mask");
+			void this.network.update(this.id, { snomask: this.snomask }).catch(() => {});
+		}
+	}
+
+	// ── messaging ─────────────────────────────────────────────────────────────
+
+	private async onMessage(command: "PRIVMSG" | "NOTICE", targets: string | undefined, text: string | undefined) {
+		const notice = command === "NOTICE";
+		if (!targets) return notice ? undefined : this.num("411", `No recipient given (${command})`);
+		if (!text) return notice ? undefined : this.num("412", "No text to send");
+		this.lastMessageAt = Date.now();
+		const list = [...new Set(targets.split(","))].slice(0, MAX_TARGETS);
+		await Promise.all(list.map((t) => this.messageOne(command, t, text)));
+	}
+
+	private async messageOne(command: "PRIVMSG" | "NOTICE", target: string, text: string) {
+		const notice = command === "NOTICE";
+		const echo = () => this.caps.has("echo-message") && this.send(fmt(this.prefix, command, target, clean(text)));
+
+		// $mask: network-wide notice (opers)
+		if (target.startsWith("$")) {
+			if (!this.priv("globops")) return;
+			const n = await this.network.globalNotice(this.prefix, `[Network notice] ${clean(text)}`);
+			return this.serverNoticeNow(`Message sent to ${n} users`);
+		}
+		// STATUSMSG: @#chan, %#chan, ...
+		let minLevel: number = Level.none;
+		let chan = target;
+		if (RANK_PREFIXES.includes(target[0]) && isChannel(target.slice(1))) {
+			minLevel = levelOfPrefix(target[0]);
+			chan = target.slice(1);
+		}
+		if (isChannel(chan)) {
+			const res = await this.channel(fold(chan)).message(this.actor(), command, chan, text, minLevel);
+			this.send(...res.lines);
+			if (res.ok) echo();
+			return;
+		}
+		// Services: /msg NickServ ..., also NickServ@server
+		const svcName = serviceName(target.split("@")[0]);
+		if (svcName) {
+			if (!notice) await this.onService(svcName, text);
+			return;
+		}
+		const sid = await nickShard(this.env, target).lookup(target);
+		const sender: SenderInfo = { prefix: this.prefix, account: this.account, oper: !!this.operClass };
+		const res: PrivateDelivery = sid
+			? await this.session(sid).deliverPrivate(fmt(this.prefix, command, target, clean(text)), sender, !notice, isCtcp(text))
+			: { delivered: false };
+		if (!res.delivered) {
+			if (!notice) this.num("401", target, "No such nick/channel");
+			return;
+		}
+		if (res.error) return this.send(res.error);
+		if (res.away) this.num("301", target, res.away);
+		echo();
+	}
+
+	// ── services ──────────────────────────────────────────────────────────────
+
+	private async onService(service: string, text: string) {
+		const [rawCmd = "HELP", ...args] = text.trim().split(/\s+/);
+		const cmd = rawCmd.toUpperCase() || "HELP";
+		if (service === "NickServ") return this.nickserv(cmd, args);
+		if (service === "OperServ") return this.operserv(cmd, args);
+		// ChanServ
+		if (cmd === "HELP") return HELP.CHANSERV.forEach((l) => this.svc("ChanServ", l));
+		const chan = args[0];
+		if (!chan || !isChannel(chan)) return this.svc("ChanServ", `Syntax: ${cmd} <#channel> ...  ("/msg ChanServ HELP" for help)`);
+		const lines = await this.channel(fold(chan)).chanservCommand(this.actor(), cmd, args);
+		this.send(...lines);
+	}
+
+	private async nickserv(cmd: string, args: string[]) {
+		const say = (t: string) => this.svc("NickServ", t);
+		const nick = this.me;
+		const acct = (name: string) => this.env.ACCOUNTS.getByName(fold(name));
+		switch (cmd) {
+			case "HELP":
+				return HELP.NICKSERV.forEach(say);
+			case "REGISTER": {
+				const [password, email = ""] = args;
+				if (!password) return say("Syntax: REGISTER <password> [email]");
+				if (this.account) return say(`You are already logged in as ${this.account}.`);
+				if (password.length < 5 || fold(password) === fold(nick)) return say("Please choose a stronger password (at least 5 characters, not your nick).");
+				if (email && !validEmail(email)) return say(`${email} is not a valid email address.`);
+				const res = await acct(nick).register(nick, password, email);
+				if (!res.ok) return say(res.error ?? "Registration failed.");
+				say(`Nickname ${nick} registered. Remember your password: you need it to IDENTIFY.`);
+				this.snotice("j", `Nick ${nick} registered by ${this.prefix}`);
+				await this.login(nick);
+				if (!mailEnabled(this.env)) return;
+				if (!email) return say("Tip: add an email with SET EMAIL <address> so you can reset your password if you forget it.");
+				return this.mailCode(nick, "verify", (to) => [
+					`A confirmation code has been sent to ${to}.`,
+					"Type /msg NickServ CONFIRM <code> to confirm it. Until then you can't reset your password by email.",
+				]);
+			}
+			case "CONFIRM": {
+				if (!this.account) return say("You must be identified to use CONFIRM.");
+				if (!args[0]) return say("Syntax: CONFIRM <code>  (the code from your email)");
+				const res = await acct(this.account).confirm(args[0]);
+				if (!res.ok) return say(res.error);
+				this.snotice("j", `Email for ${this.account} confirmed by ${this.prefix}`);
+				return say(`Your email address ${res.email} is confirmed.`);
+			}
+			case "RESEND": {
+				if (!this.account) return say("You must be identified to use RESEND.");
+				return this.mailCode(this.account, "verify", (to) => [`A new confirmation code has been sent to ${to}.`]);
+			}
+			case "RESETPASS": {
+				const [target, code, newPassword] = args;
+				if (!target || (code && !newPassword)) {
+					return say("Syntax: RESETPASS <account>  then  RESETPASS <account> <code> <new password>");
+				}
+				if (!mailEnabled(this.env)) return say("Password reset by email is not available on this network. Ask a network operator.");
+				if (!code) {
+					if (!(await acct(target).exists())) return say(`${target} is not registered.`);
+					this.snotice("o", `RESETPASS requested for ${target} by ${this.prefix}`);
+					return this.mailCode(target, "reset", (to) => [
+						`A password reset code has been sent to ${to}. It expires in 1 hour.`,
+						`Then type: /msg NickServ RESETPASS ${target} <code> <new password>`,
+					]);
+				}
+				if (newPassword.length < 5 || fold(newPassword) === fold(target)) return say("Please choose a stronger password (at least 5 characters, not your nick).");
+				const res = await acct(target).resetPassword(code, newPassword);
+				if (!res.ok) {
+					this.snotice("o", `Failed RESETPASS for ${target} by ${this.prefix}`);
+					return say(res.error);
+				}
+				this.snotice("o", `Password for ${res.name} reset by ${this.prefix}`);
+				say(`Your password has been reset. You are now identified as ${res.name}.`);
+				if (!this.account || fold(this.account) !== fold(res.name)) await this.login(res.name);
+				return;
+			}
+			case "IDENTIFY":
+			case "ID":
+			case "LOGIN": {
+				const [account, password] = args.length >= 2 ? args : [nick, args[0]];
+				if (!password) return say("Syntax: IDENTIFY [account] <password>");
+				if (this.account && fold(this.account) === fold(account)) return say(`You are already identified as ${this.account}.`);
+				const res = await acct(account).verify(password);
+				if (!res.ok || !res.name) {
+					this.snotice("o", `Failed IDENTIFY for ${account} by ${this.prefix}`);
+					return say(res.error ?? "Invalid password.");
+				}
+				await this.login(res.name);
+				return say(`Password accepted - you are now recognized as ${res.name}.`);
+			}
+			case "LOGOUT":
+				if (!this.account) return say("You are not logged in.");
+				await this.logout();
+				return say("You have been logged out.");
+			case "INFO": {
+				const target = args[0] ?? nick;
+				const info = await acct(target).info();
+				if (!info) return say(`${target} is not registered.`);
+				const isSelf = !!this.account && fold(this.account) === fold(info.name);
+				const sid = await nickShard(this.env, info.name).lookup(info.name);
+				const online = sid ? await this.session(sid).whois().catch(() => null) : null;
+				say(`${info.name} is ${online?.account && fold(online.account) === fold(info.name) ? "online and identified" : "registered"}`);
+				say(`  Registered: ${new Date(info.registeredAt).toUTCString()}`);
+				say(`   Last seen: ${new Date(info.lastSeenAt).toUTCString()}`);
+				if (isSelf || hasPriv(this.operClass, "services")) {
+					if (info.email) say(`       Email: ${info.email}${info.emailVerified || !mailEnabled(this.env) ? "" : " (unconfirmed)"}`);
+					if (info.pendingEmail) say(`   New email: ${info.pendingEmail} (waiting for CONFIRM)`);
+				}
+				const operClass = await this.network.operClassFor(info.name);
+				if (operClass) say(`  Oper class: ${operClass}`);
+				return;
+			}
+			case "GHOST":
+			case "RECOVER":
+			case "RELEASE": {
+				const [target, password] = args;
+				if (!target) return say(`Syntax: ${cmd} <nick> [password]`);
+				const owns = !!this.account && fold(this.account) === fold(target);
+				if (!owns) {
+					const res = password ? await acct(target).verify(password) : { ok: false };
+					if (!res.ok) return say("Access denied.");
+				}
+				const sid = await nickShard(this.env, target).lookup(target);
+				if (!sid || sid === this.id) return say(`${target} is not in use.`);
+				await this.session(sid).kill(`GHOST command used by ${nick}`, "NickServ").catch(() => {});
+				say(`${target} has been ghosted.`);
+				if (cmd === "RECOVER") await this.changeNick(target);
+				return;
+			}
+			case "SET": {
+				if (!this.account) return say("You must be identified to use SET.");
+				const option = (args[0] ?? "").toUpperCase();
+				if (option === "PASSWORD" && args[1]) {
+					if (args[1].length < 5 || fold(args[1]) === fold(this.account)) return say("Please choose a stronger password (at least 5 characters, not your nick).");
+					await acct(this.account).setPassword(args[1]);
+					return say("Password changed.");
+				}
+				if (option === "EMAIL" && args[1]) {
+					const email = args[1].toUpperCase() === "NONE" ? "" : args[1];
+					if (email && !validEmail(email)) return say(`${email} is not a valid email address.`);
+					const res = await acct(this.account).setEmail(email);
+					if (!email) return say("Your email address has been removed. You won't be able to reset your password by email.");
+					if (!mailEnabled(this.env)) return say(`Email changed to ${email}.`);
+					return this.mailCode(this.account, "verify", (to) => [
+						res.pending
+							? `A confirmation code has been sent to ${to}. Your current address stays in use until you CONFIRM the new one.`
+							: `A confirmation code has been sent to ${to}. Type /msg NickServ CONFIRM <code> to confirm it.`,
+					]);
+				}
+				return say("Syntax: SET PASSWORD <new> | SET EMAIL <address|NONE>");
+			}
+			case "DROP": {
+				const servicesAdmin = hasPriv(this.operClass, "services");
+				if (servicesAdmin && args[0] && !args[1] && fold(args[0]) !== fold(this.account ?? "")) {
+					if (!(await acct(args[0]).exists())) return say(`${args[0]} is not registered.`);
+					await acct(args[0]).drop();
+					this.snotice("j", `Nick ${args[0]} dropped by services admin ${nick}`);
+					return say(`${args[0]} has been dropped.`);
+				}
+				if (!this.account) return say("You must be identified to drop your nick.");
+				const res = await acct(this.account).verify(args[0] ?? "");
+				if (!res.ok) return say("Syntax: DROP <password>  (password incorrect)");
+				const dropped = this.account;
+				await acct(dropped).drop();
+				await this.logout();
+				this.snotice("j", `Nick ${dropped} dropped by ${this.prefix}`);
+				return say(`${dropped} has been dropped.`);
+			}
+			default:
+				return say(`Unknown command ${cmd}. "/msg NickServ HELP" for help.`);
+		}
+	}
+
+	/** Ask an account to email one of its codes, with a per-connection cap, and report the outcome. */
+	private async mailCode(account: string, purpose: "verify" | "reset", done: (to: string) => string[]) {
+		const say = (t: string) => this.svc("NickServ", t);
+		if (this.mailSends >= MAX_MAIL_PER_SESSION) return say("You have requested too many emails from this connection.");
+		this.mailSends++;
+		const res: MailResult = await this.env.ACCOUNTS.getByName(fold(account)).sendCode(purpose, this.prefix);
+		if (!res.ok) return say(`No email was sent: ${res.error}`);
+		// The account owner sees their own address; anyone else only a masked one.
+		const self = !!this.account && fold(this.account) === fold(account);
+		done(self ? res.to : res.masked).forEach(say);
+	}
+
+	private async operserv(cmd: string, args: string[]) {
+		const say = (t: string) => this.svc("OperServ", t);
+		if (!this.operClass) return say("Access denied. OperServ is for IRC operators.");
+		switch (cmd) {
+			case "HELP":
+				return HELP.OPERSERV.forEach(say);
+			case "OPER": {
+				const sub = (args[0] ?? "LIST").toUpperCase();
+				if (sub === "LIST") {
+					const grants = await this.network.operList();
+					say(`Oper grants (${grants.length}):`);
+					for (const g of grants) say(`  ${g.account.padEnd(16)} ${g.class.padEnd(15)} added by ${g.addedBy} on ${new Date(g.addedAt).toUTCString()}`);
+					return;
+				}
+				if (!hasPriv(this.operClass, "operserv")) return say("Access denied. Only network administrators may change oper grants.");
+				const [, account, operClass] = args;
+				if (sub === "ADD") {
+					if (!account || !operClass) return say(`Syntax: OPER ADD <account> <${Object.keys(OPER_CLASSES).join("|")}>`);
+					if (!(await this.env.ACCOUNTS.getByName(fold(account)).exists())) return say(`${account} is not a registered account.`);
+					if (!(await this.network.operGrant(account, operClass.toLowerCase(), this.operName ?? this.me)))
+						return say(`Unknown class ${operClass}. Classes: ${Object.keys(OPER_CLASSES).join(", ")}`);
+					this.snotice("s", `${this.nick} granted ${operClass} to account ${account}`);
+					return say(`${account} may now /OPER ${account} <their NickServ password> as ${operClass}.`);
+				}
+				if (sub === "DEL") {
+					if (!account) return say("Syntax: OPER DEL <account>");
+					const ok = await this.network.operRevoke(account);
+					if (ok) this.snotice("s", `${this.nick} revoked oper from account ${account}`);
+					return say(ok ? `Oper grant for ${account} removed.` : `${account} has no oper grant.`);
+				}
+				return say("Syntax: OPER ADD|DEL|LIST");
+			}
+			case "GLOBAL": {
+				if (!hasPriv(this.operClass, "services")) return say("Access denied.");
+				const text = args.join(" ");
+				if (!text) return say("Syntax: GLOBAL <message>");
+				const n = await this.network.globalNotice(`Global!services@${this.server}`, `[${this.nick}] ${clean(text)}`);
+				return say(`Global notice sent to ${n} users.`);
+			}
+			case "STATS": {
+				const l = await this.network.lusers();
+				const d = await this.env.DIRECTORY.getByName("global").stats();
+				say(`Users online: ${l.users} (max ${l.max}), invisible ${l.invisible}, opers ${l.opers}`);
+				say(`Channels: ${d.channels}`);
+				say(`Network up since ${new Date(l.bootAt).toUTCString()}`);
+				return;
+			}
+			default:
+				return say(`Unknown command ${cmd}. "/msg OperServ HELP" for help.`);
+		}
+	}
+
+	// ── operators ─────────────────────────────────────────────────────────────
+
+	private async onOper(name: string, password: string) {
+		if (this.operClass) return this.num("381", "You are already an IRC Operator");
+		let operClass: string | undefined;
+		const block = operBlocks(this.env).find((b) => fold(b.name) === fold(name));
+		if (block) {
+			const maskOk = !block.mask || matchMask(block.mask, `${this.user}@${this.host}`) || matchMask(block.mask, `${this.user}@${this.realIp}`);
+			if (!maskOk) {
+				this.snotice("o", `Failed OPER attempt by ${this.prefix} [${name}] (host mismatch)`);
+				return this.num("491", "No O-lines for your host");
+			}
+			if (safeEqual(password, block.password)) operClass = block.class;
+		} else {
+			// Accounts granted oper via OperServ authenticate with their NickServ password.
+			const granted = await this.network.operClassFor(name);
+			if (!granted) {
+				this.snotice("o", `Failed OPER attempt by ${this.prefix} [${name}] (unknown oper)`);
+				return this.num("491", "No O-lines for your host");
+			}
+			if ((await this.env.ACCOUNTS.getByName(fold(name)).verify(password)).ok) operClass = granted;
+		}
+		if (!operClass || !OPER_CLASSES[operClass]) {
+			this.snotice("o", `Failed OPER attempt by ${this.prefix} [${name}] (password incorrect)`);
+			return this.num("464", "Password Incorrect");
+		}
+		this.operClass = operClass;
+		this.operName = name;
+		this.snomask = DEFAULT_SNOMASK;
+		const added = ["o", "s", "w"].filter((m) => !this.umodes.has(m));
+		for (const m of added) this.umodes.add(m);
+		this.send(fmt(this.prefix, "MODE", this.me, `+${added.join("")}`));
+		this.num("008", `+${this.snomask}`, "Server notice mask");
+		this.num("381", `You are now ${OPER_CLASSES[operClass].title} (${operClass})`);
+		this.syncMember({ operClass });
+		void this.network.update(this.id, { operClass, umodes: this.umodeString(), snomask: this.snomask }).catch(() => {});
+		this.snotice("o", `${this.nick} (${this.user}@${this.host}) [${name}] is now an operator of class ${operClass}`);
+	}
+
+	private deoper() {
+		for (const m of "osqHWI") this.umodes.delete(m);
+		this.snotice("o", `${this.nick} is no longer an IRC operator`);
+		this.operClass = undefined;
+		this.operName = undefined;
+		this.syncMember({ operClass: "", unkickable: false, hideOper: false });
+		void this.network.update(this.id, { operClass: "", umodes: this.umodeString(), snomask: "" }).catch(() => {});
+	}
+
+	private async onKill(target: string, reason: string) {
+		if (serviceName(target)) return this.num("483", "You can't kill a service!");
+		const sid = await nickShard(this.env, target).lookup(target);
+		if (!sid) return this.num("401", target, "No such nick/channel");
+		const why = clean(reason) || "No reason";
+		this.snotice("k", `Received KILL message for ${target} from ${this.nick} (${why})`);
+		await this.session(sid).kill(why, this.me);
+	}
+
+	private async onForce(op: "join" | "part" | "nick" | "host" | "ident" | "name", label: string, target: string, args: string[]) {
+		const sid = await nickShard(this.env, target).lookup(target);
+		if (!sid) return this.num("401", target, "No such nick/channel");
+		const err = await this.session(sid).force(op, args, this.me);
+		if (err) return this.serverNoticeNow(`${label} failed: ${err}`);
+		this.snotice(op === "host" || op === "ident" || op === "name" ? "s" : "e", `${this.nick} used ${label} on ${target} (${args.join(" ")})`);
+		this.serverNoticeNow(`${label} ${target} ${args.join(" ")} done`);
+	}
+
+	private async onXline(command: string, p: string[]) {
+		const type: Xline["type"] =
+			command === "ZLINE" || command === "GZLINE" ? "Z" : command === "SHUN" ? "S" : command === "QLINE" ? "Q" : command === "KLINE" ? "K" : "G";
+		const label = type === "S" ? "Shun" : `${type}-Line`;
+		if (!p.length) return this.onStats(type);
+		let raw = p[0];
+		const removing = raw.startsWith("-");
+		if (raw.startsWith("-") || raw.startsWith("+")) raw = raw.slice(1);
+
+		// A nick resolves to that user's host (or IP for Z-lines).
+		let mask = raw;
+		if (type !== "Q" && !raw.includes("@") && !raw.includes("*") && !raw.includes(".") && !raw.includes(":")) {
+			const w = await this.lookupWhois(raw);
+			if (!w) return this.num("401", raw, "No such nick/channel");
+			mask = type === "Z" ? w.realHost : `*@${w.host}`;
+		} else if (type === "Z") {
+			mask = raw.includes("@") ? raw.split("@")[1] : raw;
+		} else if (type !== "Q" && !raw.includes("@")) {
+			mask = `*@${raw}`;
+		}
+
+		if (removing) {
+			const ok = await this.network.delXline(type, mask);
+			if (!ok) return this.serverNoticeNow(`No such ${label} ${mask}`);
+			this.snotice("G", `${this.nick} removed ${label} ${mask}`);
+			return this.serverNoticeNow(`${label} ${mask} removed`);
+		}
+		if (/^[*?@.!]*$/.test(mask.replace(/^\*@/, ""))) return this.serverNoticeNow(`Mask ${mask} is too broad`);
+
+		let rest = p.slice(1);
+		let seconds = 0;
+		if (rest.length > 1 && parseDuration(rest[0]) !== null) {
+			seconds = parseDuration(rest[0])!;
+			rest = rest.slice(1);
+		}
+		const reason = clean(rest.join(" ")) || "No reason";
+		const now = Date.now();
+		const { replaced, affected } = await this.network.addXline({
+			type, mask, reason, setBy: `${this.nick}!${this.user}@${this.host}`, setAt: now, expiresAt: seconds ? now + seconds * 1000 : 0,
+		});
+		const expiry = seconds ? `expiring in ${formatDuration(seconds)}` : "permanent";
+		this.snotice("G", `${this.nick} ${replaced ? "updated" : "added"} ${label} for ${mask} (${expiry}): ${reason}${affected ? ` [${affected} affected]` : ""}`);
+		this.serverNoticeNow(`${label} for ${mask} ${replaced ? "updated" : "added"} (${expiry})${affected ? `, ${affected} user(s) affected` : ""}`);
+	}
+
+	private async onStats(letter: string | undefined) {
+		const l = letter ?? "?";
+		const code = l.toUpperCase();
+		if ("GKZSQ".includes(code) && l.length === 1) {
+			if (!this.priv("tkl")) return;
+			for (const x of await this.network.listXlines(code)) {
+				const expires = x.expiresAt ? String(Math.floor((x.expiresAt - Date.now()) / 1000)) : "0";
+				this.num("223", x.type, x.mask, expires, String(Math.floor(x.setAt / 1000)), x.setBy, x.reason);
+			}
+		} else if (code === "O") {
+			if (!this.priv("see")) return;
+			for (const b of operBlocks(this.env)) this.num("243", "O", b.mask ?? "*", "*", b.name, b.class);
+			for (const g of await this.network.operList()) this.num("243", "O", "account", "*", g.account, g.class);
+		} else if (code === "U") {
+			const l2 = await this.network.lusers();
+			const up = Math.floor((Date.now() - l2.bootAt) / 1000);
+			this.num("242", `Server Up ${Math.floor(up / 86400)} days, ${new Date((up % 86400) * 1000).toISOString().slice(11, 19)}`);
+			this.num("250", `Highest connection count: ${l2.max}`);
+		} else {
+			for (const line of HELP.STATS) this.serverNoticeNow(line);
+		}
+		this.num("219", l, "End of /STATS report");
+	}
+
+	// ── queries ───────────────────────────────────────────────────────────────
+
+	private async onWho(mask: string | undefined) {
+		if (!mask) return this.num("315", "*", "End of /WHO list.");
+		if (isChannel(mask)) return this.send(...(await this.channel(fold(mask)).who(this.actor(), mask)));
+		if (!/[*?]/.test(mask)) {
+			const info = await this.lookupWhois(mask);
+			if (info) this.num("352", "*", info.user, info.host, this.server, info.nick, (info.away ? "G" : "H") + (info.operClass ? "*" : ""), `0 ${info.realname}`);
+			return this.num("315", mask, "End of /WHO list.");
+		}
+		const see = hasPriv(this.operClass, "see");
+		for (const u of await this.network.findOnline(mask, see)) {
+			this.num("352", "*", u.user, u.host, this.server, u.nick, "H" + (u.operClass && !u.umodes.includes("H") ? "*" : ""), `0 ${u.realname}`);
+		}
+		this.num("315", mask, "End of /WHO list.");
+	}
+
+	private async onWhois(target: string) {
+		const svc = serviceName(target);
+		if (svc) {
+			this.num("311", svc, "services", this.server, "*", `${svc.replace("Serv", "")} Services`);
+			this.num("312", svc, this.server, "Network services");
+			this.num("313", svc, "is a Network Service");
+			return this.num("318", svc, "End of /WHOIS list.");
+		}
+		const info = await this.lookupWhois(target, true);
+		if (!info) {
+			this.num("401", target, "No such nick/channel");
+			return this.num("318", target, "End of /WHOIS list.");
+		}
+		const self = info.sessionId === this.id;
+		const see = hasPriv(this.operClass, "see");
+		const n = info.nick;
+		this.num("311", n, info.user, info.host, "*", info.realname);
+		if (self || see) {
+			this.num("379", n, `is using modes +${info.umodes}`);
+			this.num("378", n, `is connecting from *@${info.realHost} ${info.realHost}`);
+		}
+		if (info.umodes.includes("r")) this.num("307", n, "is identified for this nick");
+		const showChannels = self || see || !info.umodes.includes("p");
+		const chans = showChannels
+			? info.channels.filter((c) => self || see || !c.secret || this.channels.has(fold(c.name))).map((c) => c.prefix + c.name)
+			: [];
+		if (chans.length) this.num("319", n, chans.join(" "));
+		this.num("312", n, this.server, this.env.NETWORK_NAME);
+		if (info.operClass && (!info.umodes.includes("H") || see || self))
+			this.num("313", n, `is ${OPER_CLASSES[info.operClass]?.title ?? "an IRC Operator"}`);
+		if (info.umodes.includes("B")) this.num("335", n, `is a *Bot* on ${this.env.NETWORK_NAME}`);
+		if (info.away) this.num("301", n, info.away);
+		if (info.account) this.num("330", n, info.account, "is logged in as");
+		if (!info.umodes.includes("I") || see || self)
+			this.num("317", n, String(info.idleSeconds), String(Math.floor(info.signonAt / 1000)), "seconds idle, signon time");
+		this.num("318", n, "End of /WHOIS list.");
+	}
+
+	private async lookupWhois(nick: string, asRequester = false): Promise<WhoisInfo | null> {
+		if (this.nick && fold(nick) === fold(this.nick)) return this.whois();
+		const sid = await nickShard(this.env, nick).lookup(nick);
+		if (!sid) return null;
+		const requester = asRequester ? { prefix: this.prefix, oper: !!this.operClass } : undefined;
+		return this.session(sid).whois(requester).catch(() => null);
+	}
+
+	private async onWhowas(nick: string) {
+		const entries = await nickShard(this.env, nick).whowas(nick);
+		if (!entries.length) this.num("406", nick, "There was no such nickname");
+		for (const e of entries) {
+			this.num("314", e.nick, e.user, e.host, "*", e.realname);
+			this.num("312", e.nick, this.server, new Date(e.at * 1000).toUTCString());
+		}
+		this.num("369", nick, "End of WHOWAS");
+	}
+
+	private async onUserhost(nicks: string[]) {
+		const replies = await Promise.all(
+			nicks.map(async (n) => {
+				const w = await this.lookupWhois(n);
+				if (!w) return null;
+				const oper = w.operClass && !w.umodes.includes("H") ? "*" : "";
+				return `${w.nick}${oper}=${w.away ? "-" : "+"}${w.user}@${w.host}`;
+			}),
+		);
+		this.num("302", replies.filter(Boolean).join(" "));
+	}
+
+	private async onIson(nicks: string[]) {
+		const online = await Promise.all(
+			nicks.slice(0, 32).map(async (n) => {
+				if (serviceName(n)) return n;
+				const sid = await nickShard(this.env, n).lookup(n);
+				return sid && (await this.session(sid).holdsNick(fold(n)).catch(() => false)) ? n : null;
+			}),
+		);
+		this.num("303", online.filter(Boolean).join(" "));
+	}
+
+	private async onWatch(items: string[]) {
+		if (!items.length) items = ["l"];
+		for (const item of items) {
+			const op = item[0];
+			const nick = item.slice(1);
+			if (op === "+" && nick) {
+				if (this.watching.size >= MAX_WATCH) {
+					this.num("512", `Maximum size for WATCH-list is ${MAX_WATCH} entries`);
+					continue;
+				}
+				this.watching.add(nick);
+				const p = await nickShard(this.env, nick).watch(nick, this.id, "watch", true);
+				if (p) this.num("604", p.nick, p.user, p.host, String(p.signonAt), "is online");
+				else this.num("605", nick, "*", "*", "0", "is offline");
+			} else if (op === "-" && nick) {
+				this.watching.delete(nick);
+				await nickShard(this.env, nick).watch(nick, this.id, "watch", false);
+				this.num("602", nick, "*", "*", "0", "stopped watching");
+			} else if (item.toUpperCase() === "C") {
+				await Promise.all([...this.watching].map((n) => nickShard(this.env, n).watch(n, this.id, "watch", false)));
+				this.watching.clear();
+			} else if (item.toUpperCase() === "S") {
+				this.num("603", `You have ${this.watching.size} and are on 0 WATCH entries`);
+				this.num("606", [...this.watching].join(" "));
+				this.num("607", "End of WATCH S");
+			} else if (item.toUpperCase() === "L") {
+				for (const n of this.watching) {
+					const p = await nickShard(this.env, n).presence(n);
+					if (p) this.num("604", p.nick, p.user, p.host, String(p.signonAt), "is online");
+					else if (item === "L") this.num("605", n, "*", "*", "0", "is offline");
+				}
+				this.num("607", `End of WATCH ${item}`);
+			}
+		}
+	}
+
+	private async onMonitor(op: string, targets: string | undefined) {
+		const list = (targets ?? "").split(",").filter(Boolean);
+		const presence = async (nicks: string[]) => {
+			const online: string[] = [];
+			const offline: string[] = [];
+			for (const n of nicks) {
+				const p = await nickShard(this.env, n).presence(n);
+				if (p) online.push(`${p.nick}!${p.user}@${p.host}`);
+				else offline.push(n);
+			}
+			if (online.length) this.num("730", online.join(","));
+			if (offline.length) this.num("731", offline.join(","));
+		};
+		switch (op.toUpperCase()) {
+			case "+": {
+				const added: string[] = [];
+				for (const n of list) {
+					if (this.monitoring.size >= MAX_WATCH) {
+						this.num("734", String(MAX_WATCH), list.slice(list.indexOf(n)).join(","), "Monitor list is full.");
+						break;
+					}
+					if (!validNick(n)) continue;
+					this.monitoring.add(n);
+					await nickShard(this.env, n).watch(n, this.id, "monitor", true);
+					added.push(n);
+				}
+				return presence(added);
+			}
+			case "-":
+				for (const n of list) {
+					this.monitoring.delete(n);
+					await nickShard(this.env, n).watch(n, this.id, "monitor", false);
+				}
+				return;
+			case "C":
+				await Promise.all([...this.monitoring].map((n) => nickShard(this.env, n).watch(n, this.id, "monitor", false)));
+				this.monitoring.clear();
+				return;
+			case "L":
+				if (this.monitoring.size) this.num("732", [...this.monitoring].join(","));
+				return this.num("733", "End of MONITOR list");
+			case "S":
+				return presence([...this.monitoring]);
+		}
+	}
+
+	private onSilence(arg: string | undefined) {
+		if (!arg) {
+			for (const m of this.silence) this.num("271", this.me, m);
+			return this.num("272", "End of Silence List");
+		}
+		const removing = arg.startsWith("-");
+		const mask = normalizeMask(arg.replace(/^[+-]/, ""));
+		if (removing) {
+			const before = this.silence.length;
+			this.silence = this.silence.filter((m) => fold(m) !== fold(mask));
+			if (before !== this.silence.length) this.send(fmt(this.prefix, "SILENCE", `-${mask}`));
+			return;
+		}
+		if (this.silence.length >= MAX_SILENCE) return this.num("511", mask, "Your silence list is full");
+		if (!this.silence.some((m) => fold(m) === fold(mask))) {
+			this.silence.push(mask);
+			this.send(fmt(this.prefix, "SILENCE", `+${mask}`));
+		}
+	}
+
+	// ── helpers ───────────────────────────────────────────────────────────────
+
+	private actor(): Actor {
+		return {
+			sessionId: this.id,
+			nick: this.me,
+			user: this.user ?? "~user",
+			host: this.host,
+			realname: this.realname,
+			account: this.account,
+			operClass: this.operClass,
+			away: this.away,
+			unkickable: this.umodes.has("q"),
+			hideOper: this.umodes.has("H"),
+			multiPrefix: this.caps.has("multi-prefix"),
+			userhostInNames: this.caps.has("userhost-in-names"),
+		};
+	}
+
+	/** Push member-visible changes (account, away, oper, host) to every joined channel. */
+	private syncMember(patch: Partial<MemberInfo>) {
+		for (const c of this.channels.keys()) this.channel(c).updateMember(this.id, patch).catch(() => {});
+	}
+
+	private umodeString() {
+		const order = "BDHIRSTWdiopqrswxz";
+		return [...order].filter((m) => this.umodes.has(m)).join("");
+	}
+
+	private channel(folded: string) {
+		return this.env.CHANNELS.getByName(folded);
+	}
+
+	private session(id: string) {
+		let stub = this.stubs.get(id);
+		if (!stub) {
+			stub = this.env.SESSIONS.get(this.env.SESSIONS.idFromString(id));
+			this.stubs.set(id, stub);
+		}
+		return stub;
+	}
+}
+
+function serviceName(target: string): string | undefined {
+	const f = fold(target);
+	return ["NickServ", "ChanServ", "OperServ"].find((s) => fold(s) === f);
+}
+
+function rankSymbol(ranks: string | undefined): string {
+	if (!ranks) return "";
+	for (const [m, p] of [["q", "~"], ["a", "&"], ["o", "@"], ["h", "%"], ["v", "+"]]) if (ranks.includes(m)) return p;
+	return "";
+}
+
+function applySnomask(current: string, change: string): string {
+	let sign = "+";
+	let out = current;
+	for (const ch of change) {
+		if (ch === "+" || ch === "-") sign = ch;
+		else if (ch in SNOMASK_HELP) out = sign === "+" ? (out.includes(ch) ? out : out + ch) : out.replace(ch, "");
+	}
+	return out;
+}
+
+/**
+ * Operator logins from the OPERS secret. Accepts JSON
+ * ([{"name":"admin","password":"...","class":"netadmin","mask":"*@*"}])
+ * or one "name:password:class[:mask]" per line.
+ */
+function operBlocks(env: Env): OperBlock[] {
+	const raw = (env as unknown as { OPERS?: string }).OPERS?.trim();
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw);
+		if (Array.isArray(parsed)) return parsed.filter((b) => b?.name && b?.password && b?.class in OPER_CLASSES);
+	} catch {
+		// not JSON
+	}
+	return raw
+		.split(/[\n,]/)
+		.map((l) => l.trim().split(":"))
+		.filter(([name, password, cls]) => name && password && cls in OPER_CLASSES)
+		.map(([name, password, cls, mask]) => ({ name, password, class: cls, mask }));
+}
+
+function stripPort(addr: string): string {
+	if (addr.startsWith("[")) return addr.slice(1, addr.indexOf("]")); // [v6]:port
+	if (addr.split(":").length === 2) return addr.split(":")[0]; // v4:port
+	return addr;
+}
+
+/** Hide client IPs behind a stable, non-reversible hostname. */
+async function cloak(ip: string, salt: string): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${salt}:${ip}`));
+	const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+	return `${hex.slice(0, 8)}.${hex.slice(8, 16)}.edge`;
+}

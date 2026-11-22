@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local development. In production: set the OPERS secret.
+# Format: name:password:class[:user@host mask], comma or newline separated,
+# or JSON: [{"name":"admin","password":"...","class":"netadmin","mask":"*@*"}]
+# Classes: locop, globop, admin, services-admin, netadmin
+OPERS="admin:change-me-please:netadmin"
