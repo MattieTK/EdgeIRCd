@@ -1,4 +1,5 @@
-# Copy to .dev.vars for local development. In production: set the OPERS secret.
+# Secrets for local development: copy to .dev.vars. In production they are uploaded with
+# `cf deploy --secrets-file`. Settings that are not secret go in .env (see .env.example).
 # Format: name:password:class[:user@host mask], comma or newline separated,
 # or JSON: [{"name":"admin","password":"...","class":"netadmin","mask":"*@*"}]
 # Classes: locop, globop, admin, services-admin, netadmin

@@ -1,10 +1,44 @@
+import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import { bindings, defineConfig, defineWorker, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+// Nothing in this file belongs to one deployment. Hostnames, the network's name, the account
+// and anything else of your own go in `.env` next to it, which git ignores: copy `.env.example`
+// and edit it. With no `.env`, the defaults below give a working local server.
+// Secrets don't go there. They live in `.dev.vars` locally and are uploaded on deploy with
+// `--secrets-file` (see README).
+const settings = readSettings();
+
+function readSettings(): Record<string, string | undefined> {
+	try {
+		return parseEnv(readFileSync(new URL(".env", import.meta.url), "utf8"));
+	} catch (err) {
+		if ((err as { code?: string }).code === "ENOENT") return {};
+		throw err;
+	}
+}
+
+/** A setting from `.env`, or the default when it is missing or empty. */
+function setting(name: string, fallback: string): string {
+	return settings[name]?.trim() || fallback;
+}
+
+/** A setting that may be set to "" on purpose, for example to turn a feature off. */
+function optional(name: string, fallback: string): string {
+	return settings[name] ?? fallback;
+}
+
+const network = setting("NETWORK_NAME", "ExampleNet");
+const webDomains = setting("WEB_DOMAINS", "")
+	.split(",")
+	.map((d) => d.trim())
+	.filter(Boolean);
 
 // Declared separately so the Durable Object bindings below can reference it
 // and get typed RPC stubs (DurableObjectNamespace<IrcSession>, ...).
 const self = defineWorker({
-	name: "edgeircd",
+	name: setting("WORKER_NAME", "edgeircd"),
 	entrypoint,
 	compatibilityDate: "2026-11-08",
 	exports: {
@@ -27,6 +61,8 @@ const self = defineWorker({
 });
 
 export default defineConfig({
+	// Unset means the account your `cf` login uses.
+	accountId: setting("CLOUDFLARE_ACCOUNT_ID", "") || undefined,
 	worker: {
 		...self,
 		observability: { enabled: true },
@@ -35,9 +71,10 @@ export default defineConfig({
 		// It also opens a WebSocket to each channel its user joins, and every open counts
 		// as a subrequest; the default allowance would run out on a very long connection.
 		limits: { cpuMs: 300_000, subrequests: 1_000_000 },
-		// Web client and IRC-over-WebSocket, on both names. Raw TCP is on irc.tk.gg via Spectrum
-		// (see README), which can't share a hostname with a Worker custom domain.
-		domains: ["edgeirc.tk.gg", "webirc.tk.gg"],
+		// Web client and IRC-over-WebSocket: WEB_DOMAINS, a comma-separated list. Raw TCP reaches
+		// SERVER_NAME through Spectrum (see README), which can't share a hostname with a Worker
+		// custom domain, so SERVER_NAME must not be in this list.
+		domains: webDomains.length ? webDomains : undefined,
 		// Raw TCP: `cf dev` opens a local listener on this port; in production
 		// a Spectrum app (traffic_type "worker") forwards TCP to this Worker.
 		// Both ports accept plaintext and TLS: the Worker detects a TLS ClientHello and
@@ -64,31 +101,46 @@ export default defineConfig({
 			// so bans on cloaked hosts stop matching.
 			CLOAK_KEY: bindings.secret(),
 			// NickServ email (address confirmation, password resets) via Cloudflare Email Service.
-			// EMAIL_FROM must be on a domain onboarded to Email Sending; set it to "" to turn email off.
+			// EMAIL_FROM must be on a domain onboarded to Email Sending; "" (the default) turns email off.
 			// Locally, `cf dev` simulates sending and prints each message to the console.
 			EMAIL: bindings.sendEmail(),
-			EMAIL_FROM: bindings.text("nickserv@irc.tk.gg"),
+			EMAIL_FROM: bindings.text(optional("EMAIL_FROM", "")),
 			// TLS certificate for SERVER_NAME from Let's Encrypt, via DNS-01 challenges.
 			// The token needs Zone:Read and DNS:Edit on the zone that holds SERVER_NAME.
 			CLOUDFLARE_DNS_TOKEN: bindings.secret(),
 			// "" means Let's Encrypt production. For testing, use
 			// https://acme-staging-v02.api.letsencrypt.org/directory (set it in .dev.vars).
-			ACME_DIRECTORY: bindings.text(""),
+			ACME_DIRECTORY: bindings.text(optional("ACME_DIRECTORY", "")),
 			// "off" sends all channel traffic through members' sessions (one billed call per
 			// member per message) instead of the gateways' WebSockets to channels.
-			CHANNEL_SOCKETS: bindings.text("on"),
-			SERVER_NAME: bindings.text("irc.tk.gg"),
-			NETWORK_NAME: bindings.text("EdgeIRC"),
+			CHANNEL_SOCKETS: bindings.text(setting("CHANNEL_SOCKETS", "on")),
+			// The IRC server's name: the hostname IRC clients connect to, and the name on the
+			// TLS certificate.
+			SERVER_NAME: bindings.text(setting("SERVER_NAME", "irc.example.com")),
+			NETWORK_NAME: bindings.text(network),
+			// Each of these is several lines of text. In `.env`, put the value in double quotes
+			// and either break the lines or write \n between them.
 			MOTD: bindings.text(
-				"Welcome to EdgeIRC, running EdgeIRCd: an IRC server built from Cloudflare Workers and Durable Objects.\n" +
-					"Every connection is a Durable Object. Every channel is a Durable Object.\n" +
-					"Try: /join #lobby  ·  /help  ·  /msg NickServ HELP  ·  /msg ChanServ HELP",
+				setting(
+					"MOTD",
+					`Welcome to ${network}, running EdgeIRCd: an IRC server built from Cloudflare Workers and Durable Objects.\n` +
+						"Every connection is a Durable Object. Every channel is a Durable Object.\n" +
+						"Try: /join #lobby  ·  /help  ·  /msg NickServ HELP  ·  /msg ChanServ HELP",
+				),
 			),
-			ADMIN_INFO: bindings.text("EdgeIRC on Cloudflare Workers (EdgeIRCd)\nOperated by the network administrators\nFor help, /join #help or message an IRC operator"),
+			ADMIN_INFO: bindings.text(
+				setting(
+					"ADMIN_INFO",
+					`${network} on Cloudflare Workers (EdgeIRCd)\nOperated by the network administrators\nFor help, /join #help or message an IRC operator`,
+				),
+			),
 			RULES: bindings.text(
-				"1. Be kind. Harassment, hate speech and spam are not allowed.\n" +
-					"2. No flooding or abuse of bots and services.\n" +
-					"3. Follow channel operators' instructions in their channels.",
+				setting(
+					"RULES",
+					"1. Be kind. Harassment, hate speech and spam are not allowed.\n" +
+						"2. No flooding or abuse of bots and services.\n" +
+						"3. Follow channel operators' instructions in their channels.",
+				),
 			),
 		},
 	},

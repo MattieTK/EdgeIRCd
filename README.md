@@ -122,7 +122,8 @@ Both kinds are created on demand near the people using them.
 ```sh
 npm install
 npm run dev               # Vite + workerd: HTTP on :5173, raw IRC/TCP on :6667
-cp .dev.vars.example .dev.vars   # oper login for local testing
+cp .dev.vars.example .dev.vars   # local secrets: oper login, cloak key
+cp .env.example .env             # this deployment's settings (the email tests need EMAIL_FROM set)
 npm run smoke             # end-to-end test: 2 TCP clients + 1 WebSocket client
 npm run test:features     # ranks, bans, services, SASL, opers, G-lines, WATCH, ...
 npm run test:email        # NickServ email: CONFIRM, SET EMAIL, RESETPASS
@@ -145,8 +146,24 @@ The smoke test takes arguments for another host: `node scripts/smoke.mjs <host> 
 ## Deploy
 
 ```sh
+cp .env.example .env    # then edit it
 npx cf deploy
 ```
+
+`cloudflare.config.ts` holds nothing specific to one deployment. It reads `.env`, which git
+ignores, for everything that is yours:
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `CLOUDFLARE_ACCOUNT_ID` | The account to deploy to | the account your `cf` login uses |
+| `WORKER_NAME` | The Worker's name | `edgeircd` |
+| `SERVER_NAME` | The IRC server's name: the hostname IRC clients connect to, and the name on the TLS certificate | `irc.example.com` |
+| `WEB_DOMAINS` | Hostnames for the web client and WebSocket endpoint, separated by commas | none |
+| `NETWORK_NAME` | The network's name | `ExampleNet` |
+| `EMAIL_FROM` | The address NickServ sends from; empty turns email off | empty |
+| `MOTD`, `ADMIN_INFO`, `RULES` | Text for `MOTD`, `ADMIN` and `RULES`, several lines each | generic text that names the network |
+
+`.env.example` documents each one. Secrets are kept apart from these settings.
 
 The first deploy needs the secrets: `npx cf deploy --secrets-file .env.production`, where the
 gitignored file contains:
@@ -157,8 +174,8 @@ gitignored file contains:
   everyone a new cloak, so bans set on cloaked hosts stop matching.
 - for TLS, `CLOUDFLARE_DNS_TOKEN=<token>` (see [TLS](#tls))
 
-The web client and WebSocket endpoint are served on the Worker's custom domains (`domains` in
-`cloudflare.config.ts`, `edgeirc.tk.gg` and `webirc.tk.gg` here). The client's `*about` window
+The web client and WebSocket endpoint are served on the Worker's custom domains (`WEB_DOMAINS` in
+`.env`; `edgeirc.tk.gg` and `webirc.tk.gg` on the live network). The client's `*about` window
 (`src/about.txt`) explains the design to visitors and links to the source, so change the link in a fork. Raw TCP needs a **Spectrum app with a Worker origin**
 on a zone you own:
 
@@ -187,8 +204,8 @@ Spectrum constraints, per the docs:
   Spectrum Enterprise, apps can only be `direct` or `worker`, so they can't serve HTTPS either. That's
   why TCP and the web client use different hostnames (`irc.tk.gg` and `edgeirc.tk.gg`).
 
-To configure the server, edit `SERVER_NAME`, `NETWORK_NAME`, `MOTD`, `RULES` and `ADMIN_INFO` in
-`cloudflare.config.ts`. Set the `OPERS` secret in production, for example `admin:<long random password>:netadmin`.
+To configure the server, set `SERVER_NAME`, `NETWORK_NAME`, `MOTD`, `RULES` and `ADMIN_INFO` in
+`.env`. Set the `OPERS` secret in production, for example `admin:<long random password>:netadmin`.
 
 ### TLS
 
@@ -220,10 +237,10 @@ using the `EMAIL` send_email binding.
 
 1. Onboard a sending domain: in the dashboard, go to **Email Service > Email Sending > Onboard Domain**,
    or run `npx cf email-sending subdomains create`. Onboarding adds the SPF, DKIM, DMARC and bounce records.
-2. Set `EMAIL_FROM` in `cloudflare.config.ts` to an address on that domain, for example `nickserv@mail.example.com`.
+2. Set `EMAIL_FROM` in `.env` to an address on that domain, for example `nickserv@mail.example.com`.
 3. Deploy. Check your quotas with `npx cf email-sending limits`.
 
-Set `EMAIL_FROM` to `""` to turn email off. With email off, NickServ stores addresses without
+Leave `EMAIL_FROM` empty to turn email off. With email off, NickServ stores addresses without
 confirming them, and RESETPASS isn't available.
 
 ## Features
@@ -325,6 +342,7 @@ TLS-only mode `+z`, and server linking. A network built from Durable Objects has
 
 ```
 cloudflare.config.ts   cf project config: connect triggers on :6667/:6697, 7 Durable Object classes, cron, email
+.env.example           template for .env: this deployment's hostnames, network name and account
 src/index.ts           Worker: TCP connect() + WebSocket /ws + web client
 src/gateway.ts         Worker side of each connection: socket, keepalive, flood control, WebSockets to the session and channels
 src/session.ts         IrcSession DO: per-connection protocol handling (hibernates between events)
