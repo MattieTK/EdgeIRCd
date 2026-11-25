@@ -31,8 +31,8 @@ Both kinds are created on demand near the people using them.
                  │ IrcChannel DO    │  │ NickRegistry DO × 32 │            │ #another-channel │
                  │ (1 per channel)  │  │ (sharded by nick)    │            └──────────────────┘
                  │ members, topic,  │  └──────────────────────┘
-                 │ modes in SQLite  │──batched deliver() to every member's session
-                 └────────┬─────────┘
+                 │ modes in SQLite  │──lines──▶ each member's Worker, over a WebSocket it opened
+                 └────────┬─────────┘           (or deliver() to the member's session, if it has none)
                           │ coalesced updates
                           ▼
                  ┌──────────────────┐
@@ -42,12 +42,12 @@ Both kinds are created on demand near the people using them.
 
 | Object | Key | Responsibility |
 | --- | --- | --- |
-| **Worker** (`src/index.ts`, `src/gateway.ts`) | — | The gateway. `connect()` accepts a TCP socket, terminates TLS if the client starts a handshake, and opens a WebSocket to a fresh `IrcSession` (`newUniqueId()`). `fetch()` does the same for WebSocket clients at `/ws`, and serves a small web client at `/`. It answers PING/PONG, sends keepalive PINGs, enforces ping timeouts, flood control and the SendQ, so none of that needs a timer in the session. Holds no IRC state. |
+| **Worker** (`src/index.ts`, `src/gateway.ts`) | — | The gateway. `connect()` accepts a TCP socket, terminates TLS if the client starts a handshake, and opens a WebSocket to a fresh `IrcSession` (`newUniqueId()`). `fetch()` does the same for WebSocket clients at `/ws`, and serves a small web client at `/`. It answers PING/PONG, sends keepalive PINGs, enforces ping timeouts, flood control and the SendQ, so none of that needs a timer in the session. It also opens a WebSocket to each channel the user joins and writes what arrives on it to the client. Holds no IRC state. |
 | **IrcSession** (`src/session.ts`) | unique per connection | Speaks IRC: registration, commands, services front-ends. Keeps the user's nick, modes and joined channels in SQLite and accepts the gateway's WebSocket with the Hibernation API, so it sleeps (and isn't billed) between events. Other objects call its `deliver()` RPC to write to the client. |
-| **IrcChannel** (`src/channel.ts`) | casefolded channel name | Stores members, ops and voice, topic, and modes (`+imntkl`) in SQLite, so it survives eviction. Sends messages to every member's session, batching lines per recipient. Deleted when the last member leaves. |
+| **IrcChannel** (`src/channel.ts`) | casefolded channel name | Stores members, ops and voice, topic, and modes (`+imntkl`) in SQLite, so it survives eviction. Writes each line to its members' gateways over their WebSockets, and to the session of any member that has none. Deleted when the last member leaves. |
 | **NickRegistry** (`src/registry.ts`) | `shard-N`, hash of nick | Enforces unique nicks and routes DMs and WHOIS. If a claimed nick's session is dead, the next claim takes it over. |
 | **ChannelDirectory** (`src/registry.ts`) | `global` | Channel index for `LIST`. Channels send it at most one update every 2s. |
-| **Account** (`src/accounts.ts`) | casefolded account name | One NickServ account: a PBKDF2 password hash, email (confirmed or not), hashed emailed codes, timestamps and a failed-login lockout. |
+| **Account** (`src/accounts.ts`) | casefolded account name | One NickServ account: a PBKDF2 password hash, a registration id, email (confirmed or not), hashed emailed codes, timestamps and per-address login and code limits. |
 | **NetworkState** (`src/network.ts`) | `global` | The network's control plane. Tracks who is online (for LUSERS, WHO masks and applying new bans), oper grants and G/K/Z-lines, shuns and Q-lines. Sends server notices and WALLOPS, and enforces the per-address NickServ email limit. Chat messages never pass through it. |
 
 ### Design notes
@@ -61,15 +61,34 @@ Both kinds are created on demand near the people using them.
 - **State survives hibernation.** A session saves its state to SQLite whenever it changes
   (WHOIS idle time at most once a minute) and reloads it in its constructor after waking.
   When the connection ends, it deletes its storage.
-- **Delivery goes to sessions, not sockets.** A channel never touches a socket. It calls
-  `deliver(lines)` on each member's session. Calls on the same stub arrive in order, so
-  each recipient sees the channel's messages in order. Each call is a billed request, so a
-  channel sends everything for one recipient from the same turn in one call, and in a busy
-  channel collects lines for up to 50ms. It flushes before NICK and QUIT so those can't
-  overtake earlier messages.
-- **Peers hear about NICK and QUIT once.** A session asks each of its channels for the
-  member list (`rename` / `quit` return `peers`), merges the lists, and notifies each peer
-  once, even when you share many channels with them.
+- **Channels write straight to gateways.** A Durable Object pays for every call it makes
+  to another object, but nothing for a message it sends down a WebSocket. So each gateway
+  opens a WebSocket to every channel its user is in (accepted with the Hibernation API,
+  like the session's), and the channel writes its lines to those. A message to a channel of
+  a thousand costs the channel one request, not a thousand, and wakes none of the members'
+  sessions. The gateway applies what the session used to: it drops channel messages for
+  deaf users (`+d`) and adds `server-time` tags.
+- **The sockets are a shortcut, not the source of truth.** Membership lives in the
+  channel's SQLite roster. A member with no socket is reached by calling `deliver(lines)`
+  on its session, batched per recipient (everything from one turn, and up to 50ms of lines
+  in a busy channel). That covers the moment after a join, a channel that was reset, a
+  channel at its socket limit (16,000), and `CHANNEL_SOCKETS="off"`, which turns the
+  sockets off altogether.
+- **Order is kept while a member moves onto its socket.** The channel switches to a
+  socket the moment it accepts it, but lines it sent just before, through the session, may
+  still be on their way. So the channel follows them with a marker, and the gateway holds
+  the socket's lines until the marker arrives.
+- **Reconnects are spread out.** When a channel is reset, every member's socket closes at
+  once. Each gateway waits a random time, up to 30 seconds, before reconnecting, and
+  doubles that on each failure, so a large channel isn't hit by all its members in the
+  same second. Nothing is lost meanwhile: the channel reaches them through their sessions.
+- **Peers hear about NICK and QUIT once.** Each channel the user is in writes the line to
+  its members' sockets, tagged with an id for the event, and returns the members it has no
+  socket for; the session notifies those. Someone who shares several channels with the
+  user receives several copies, and their gateway shows the first. Within a channel the
+  line can't overtake the user's earlier messages. Across channels it can, by a few
+  milliseconds: a message sent in one channel just before a nick change may arrive after
+  the NICK line that came through another.
 - **Self-healing, without a sweep.** If a session's object is reset (by a deploy, say), the
   gateway sees its WebSocket close without a goodbye and tells the session, which tears down
   its nick, channels and presence. Any call that finds a session without a gateway does the
@@ -81,15 +100,21 @@ Both kinds are created on demand near the people using them.
 
 ### Where the limits are
 
-- **Very large channels.** Each message costs one RPC per member (fewer when batched). That
-  is fine up to thousands of members. Beyond that, split a channel into sub-shards: a root
-  channel DO that forwards to N fanout DOs.
+- **Very large channels.** One object writes every line to every member, on one thread,
+  and holds at most 16,000 of their sockets (members past that are reached through their
+  sessions, at one billed call each). Thousands of members should be fine, but this hasn't
+  been load-tested. Beyond that, split a channel: a root channel DO that forwards to N
+  fanout DOs, each holding a share of the sockets.
+- **Sockets per connection.** A gateway holds up to 51 WebSockets (50 channels and the
+  session). Each one it opens counts against the Worker's subrequest limit, which is
+  raised to 1,000,000 (`limits.subrequests`).
 - **Worker CPU per connection.** The gateway relays every line and does TLS in the Worker,
   so a connection's CPU time adds up over its life. The CPU limit is raised to the maximum
   (5 minutes, `limits.cpuMs`); a typical connection uses a few seconds a day. Connections
   are also restarted by Workers runtime updates.
 - **Cost.** Roughly the $5 Workers Paid base for hundreds of always-connected users, and
-  about $10–20 a month per 1,000, mostly `deliver()` requests. Spectrum bandwidth is extra.
+  a few dollars a month per 1,000 beyond that (an estimate from a model, not a measurement).
+  Spectrum bandwidth is extra, and at scale it is most of the bill.
 
 ## Run locally
 
@@ -101,6 +126,9 @@ npm run smoke             # end-to-end test: 2 TCP clients + 1 WebSocket client
 npm run test:features     # ranks, bans, services, SASL, opers, G-lines, WATCH, ...
 npm run test:email        # NickServ email: CONFIRM, SET EMAIL, RESETPASS
 npm run test:gateway      # TLS, flood control, keepalive, ping timeout, hibernation (~3 min)
+npm run test:sockets      # channel delivery over the gateways' WebSockets to channels
+npm run test:unit         # the gateway's handling of channel sockets, against fakes (no server needed)
+npm run test:security     # regression tests for security fixes (~90 s; needs `cf dev`, see the script's header)
 ```
 
 Locally, `cf dev` simulates the email binding: nothing is actually sent, and each message is
@@ -120,8 +148,13 @@ npx cf deploy
 ```
 
 The first deploy needs the secrets: `npx cf deploy --secrets-file .env.production`, where the
-gitignored file contains `OPERS=admin:<long random password>:netadmin` and, for TLS,
-`CLOUDFLARE_DNS_TOKEN=<token>` (see [TLS](#tls)).
+gitignored file contains:
+
+- `OPERS=admin:<long random password>:netadmin`
+- `CLOAK_KEY=<output of openssl rand -hex 32>`: the key for host cloaks. The server refuses
+  every connection without it. Keep it secret, and don't change it casually: a new key gives
+  everyone a new cloak, so bans set on cloaked hosts stop matching.
+- for TLS, `CLOUDFLARE_DNS_TOKEN=<token>` (see [TLS](#tls))
 
 The web client and WebSocket endpoint are served on the Worker's custom domain (`domains` in
 `cloudflare.config.ts`, `webirc.tk.gg` here). Raw TCP needs a **Spectrum app with a Worker origin**
@@ -216,26 +249,38 @@ USERMODES, CHANMODES, RANKS, EXTBANS, SNOMASKS, OPERCMDS, OPERCLASSES, NICKSERV,
 **Registration (built-in services)**
 - **NickServ** (`/msg NickServ` or `/NS`): REGISTER, CONFIRM, RESEND, IDENTIFY, LOGOUT, INFO, GHOST/RECOVER,
   RESETPASS, SET PASSWORD/EMAIL and DROP.
-  - Each account is its own Durable Object, with salted PBKDF2-SHA256 passwords and a lockout after repeated failures.
+  - Each account is its own Durable Object, with salted PBKDF2-SHA256 passwords.
+  - Wrong passwords are counted per client address (an IPv6 address counts as its /64):
+    - 8 wrong passwords lock out that address for 5 minutes. Other addresses, including the owner's, can still log in.
+    - After 40 wrong passwords from all addresses within 5 minutes, the account takes logins only from
+      addresses that have logged in to it before, until the failures age out.
+  - Each registration of a name has its own id. Logins, channel access and oper grants belong to the id,
+    so when an account is dropped they end: its other connections are logged out, its oper grant is removed,
+    and whoever registers the name next gets none of its channel access.
   - **Email**, sent with Cloudflare Email Service:
-    - REGISTER and SET EMAIL email an 8-character code, and `CONFIRM <code>` confirms the address.
+    - REGISTER and SET EMAIL email a 10-character code, and `CONFIRM <code>` confirms the address.
     - A confirmed address stays in use until its replacement is confirmed. The old address then gets a notice.
     - `RESETPASS <account>` emails a reset code to the confirmed address, shown masked to the requester.
-      `RESETPASS <account> <code> <new password>` sets the password, clears any lockout and logs you in.
+      `RESETPASS <account> <code> <new password>` sets the password and logs you in.
     - Changing or resetting a password also sends a notice.
-    - Codes are stored as SHA-256 hashes. They are single-use, expire after 24 hours (confirm) or 1 hour (reset),
-      and are cancelled after 5 wrong guesses.
+    - Codes are stored as SHA-256 hashes and expire after 24 hours (confirm) or 1 hour (reset).
+      Asking for another code doesn't cancel the ones already sent; using one cancels the rest.
+    - Wrong guesses never cancel a code, since anyone can send them. Each client address gets 5 wrong
+      guesses an hour per account, and a fresh 5 when it asks for a new code.
     - Sending is rate-limited at several levels:
-      - per account: 1 minute before re-sending the same code to the same address, and 5 emails a day
+      - per account: 1 minute before re-sending to the same address; 5 confirmation emails a day; and
+        5 reset emails a day, of which any one client address can ask for 2. An address that has
+        logged in to the account before can still ask for its 2 after the 5 are used up.
       - per connection: 5 emails
-      - per recipient address: 5 an hour, across all accounts
-      - network-wide: 300 an hour
+      - per recipient address, across all accounts: 5 confirmation and 8 reset emails an hour
+      - network-wide: 300 of each an hour
   - You can log in with SASL PLAIN, `PASS account:password`, or IDENTIFY.
   - Anyone who takes a registered nick without identifying gets a warning and is renamed to `Guest#####` after 60 seconds.
 - **ChanServ** (`/msg ChanServ` or `/CS`): REGISTER, DROP, INFO, ACCESS ADD/DEL/LIST with levels VOP/HOP/AOP/SOP
   (also the VOP/HOP/AOP/SOP shortcut commands), OP/DEOP/HALFOP/VOICE/PROTECT/OWNER and their DE- forms,
   KICK, BAN, UNBAN, INVITE, TOPIC, STATUS, and SET FOUNDER/DESC/KEEPTOPIC/ENTRYMSG/MLOCK.
   - The registration lives in the channel's own Durable Object, so a registered channel keeps its settings when everyone leaves.
+  - If the founder's account is dropped, nobody has founder access until a services admin runs `SET <#chan> FOUNDER <account>`.
   - ChanServ sets ranks automatically on join: founder gets `~`, SOP `&`, AOP `@`, HOP `%`, VOP `+`.
   - AOP and above can always join, bypassing +i, +k, +l and bans.
 - **OperServ** (`/msg OperServ` or `/OS`): OPER ADD/DEL/LIST, GLOBAL and STATS.
@@ -246,7 +291,8 @@ USERMODES, CHANMODES, RANKS, EXTBANS, SNOMASKS, OPERCMDS, OPERCLASSES, NICKSERV,
   1. **Oper blocks** in the `OPERS` secret, for example `admin:<password>:netadmin[:user@host-mask]`.
      Locally this goes in `.dev.vars`; copy it from `.dev.vars.example`.
   2. **Registered sysops**: a netadmin runs `/OS OPER ADD <account> <class>`. That user can then
-     `/OPER <account> <their NickServ password>`.
+     `/OPER <account> <their NickServ password>`. `/OS OPER DEL <account>` removes the grant and takes
+     operator status from every connection that is using it. Changing a grant's class does the same.
 - Oper commands:
   - KILL, WALLOPS, GLOBOPS/LOCOPS
   - GLINE/KLINE/ZLINE/GZLINE/SHUN/QLINE, with durations; new bans apply to users already online
@@ -254,7 +300,9 @@ USERMODES, CHANMODES, RANKS, EXTBANS, SNOMASKS, OPERCMDS, OPERCLASSES, NICKSERV,
   - CHGHOST/CHGIDENT/CHGNAME, SETHOST/SETIDENT
   - USERIP, STATS G/K/Z/S/Q/O/u, REHASH
 - Opers with override privileges can act in channels without holding a rank.
-- Server notices go to opers through snomasks `c k o G n s e j`. Real IPs are visible only to opers.
+- Server notices go to opers through snomasks `c k o G n s e j`.
+- Real IPs are visible only to opers. Everyone else sees a cloak: an HMAC of the address under the
+  `CLOAK_KEY` secret, so it can't be worked back to the address.
 
 **Other commands**
 - Channels and messaging: JOIN, PART, CYCLE, TOPIC, NAMES, KICK, INVITE, KNOCK, LIST (filters `>n`, `<n` and masks), PRIVMSG and NOTICE.
@@ -264,7 +312,9 @@ USERMODES, CHANMODES, RANKS, EXTBANS, SNOMASKS, OPERCMDS, OPERCLASSES, NICKSERV,
 - IRCv3 caps: `sasl`, `server-time`, `echo-message`, `multi-prefix` and `userhost-in-names`.
 
 **Server behaviour**: RFC 1459 casemapping, a full `ISUPPORT` (005), a token-bucket flood limit
-(burst 20, 4 lines/s; opers are exempt), a 1 MiB SendQ cap and ping timeouts.
+(burst 20, 4 lines/s; opers are exempt), a 1 MiB SendQ cap and ping timeouts. A connection has
+60 seconds to register (NICK and USER, plus any CAP/SASL exchange). Until it has, it can't be
+messaged or invited, and a Z-lined address is refused as soon as it sends NICK.
 
 **Not implemented yet**: `+f`/`+j` flood modes, spamfilter, `+H` channel history, vhost blocks,
 TLS-only mode `+z`, and server linking. A network built from Durable Objects has no separate servers to link.
@@ -274,7 +324,7 @@ TLS-only mode `+z`, and server linking. A network built from Durable Objects has
 ```
 cloudflare.config.ts   cf project config: connect triggers on :6667/:6697, 7 Durable Object classes, cron, email
 src/index.ts           Worker: TCP connect() + WebSocket /ws + web client
-src/gateway.ts         Worker side of each connection: socket, keepalive, flood control, WebSocket to the session
+src/gateway.ts         Worker side of each connection: socket, keepalive, flood control, WebSockets to the session and channels
 src/session.ts         IrcSession DO: per-connection protocol handling (hibernates between events)
 src/channel.ts         IrcChannel DO: per-channel state and fanout
 src/registry.ts        NickRegistry (sharded; also WHOWAS + WATCH/MONITOR) + ChannelDirectory DOs
@@ -293,6 +343,8 @@ scripts/smoke.mjs      end-to-end test (core protocol)
 scripts/features.mjs   end-to-end test (ranks, services, opers and other features)
 scripts/email.mjs      end-to-end test (NickServ email, using cf dev's simulated sends)
 scripts/gateway.mjs    end-to-end test (TLS, flood control, keepalive, hibernation, nick protection; ~3 min)
+scripts/sockets.mjs    end-to-end test (channel sockets: ordering, NICK/QUIT, KICK, PART, deaf mode, server-time)
+scripts/gateway-unit.mjs  unit test of the gateway's channel sockets (resets, refusals, silent sockets)
 ```
 
 ## License

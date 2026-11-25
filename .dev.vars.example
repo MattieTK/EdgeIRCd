@@ -9,3 +9,7 @@ OPERS="admin:change-me-please:netadmin"
 CLOUDFLARE_DNS_TOKEN=""
 # Use Let's Encrypt staging locally so testing doesn't use up production rate limits.
 ACME_DIRECTORY="https://acme-staging-v02.api.letsencrypt.org/directory"
+
+# Key for host cloaks (at least 32 characters). Any value works locally;
+# in production use `openssl rand -hex 32` and keep it secret.
+CLOAK_KEY="local-development-cloak-key-0123456789"

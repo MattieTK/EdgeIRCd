@@ -1,4 +1,4 @@
-import { attachSession, Gateway } from "./gateway.ts";
+import { attachChannel, attachSession, Gateway } from "./gateway.ts";
 import { readLineBatches } from "./protocol.ts";
 import { type ByteChannel, currentCertificate, looksLikeTls, plainChannel, tlsChannel } from "./tls.ts";
 import { webClientHtml } from "./webclient.ts";
@@ -77,6 +77,7 @@ export default {
 			},
 			() => session.stub.detached(),
 			() => channel.cipher(),
+			channelSockets(env, session.stub),
 		);
 		try {
 			for await (const lines of readLineBatches(channel.readable)) gateway.fromClient(lines);
@@ -110,6 +111,11 @@ export default {
 	},
 } satisfies ExportedHandler<Env>;
 
+function channelSockets(env: Env, session: { id: DurableObjectId }) {
+	const sessionId = session.id.toString();
+	return { open: (channel: string, token: string) => attachChannel(env, sessionId, channel, token) };
+}
+
 /** IRCv3 WebSocket transport (https://ircv3.net/specs/extensions/websocket): one IRC line per message. */
 async function webSocketClient(request: Request, env: Env, url: URL): Promise<Response> {
 	const session = await attachSession(env, {
@@ -142,6 +148,8 @@ async function webSocketClient(request: Request, env: Env, url: URL): Promise<Re
 			},
 		},
 		() => session.stub.detached(),
+		undefined,
+		channelSockets(env, session.stub),
 	);
 	const decoder = new TextDecoder();
 	ws.addEventListener("message", (ev) => {

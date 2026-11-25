@@ -7,6 +7,8 @@ export interface MemberInfo {
 	realname: string;
 	/** NickServ account the user is identified to. */
 	account?: string;
+	/** Which registration of that account name (see Account). Channel access is given to this, not to the name. */
+	accountId?: string;
 	/** IRC operator class, if opered. */
 	operClass?: string;
 	away?: string;

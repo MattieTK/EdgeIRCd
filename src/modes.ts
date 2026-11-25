@@ -67,7 +67,7 @@ export const CHANMODE_HELP: Record<string, string> = {
 	M: "Only registered (identified) users or voiced users may speak.",
 	N: "No nick changes while in the channel.",
 	O: "IRC operators only (only opers can set).",
-	P: "Permanent: the channel persists when empty (only opers can set).",
+	P: "Permanent: the channel persists when empty, and joining it empty gives no rank (only opers can set).",
 	Q: "No kicks, except by ChanServ and opers with override.",
 	R: "Only registered (identified) users may join.",
 	S: "Strip color codes from messages.",

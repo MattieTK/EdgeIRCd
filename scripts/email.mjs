@@ -77,7 +77,7 @@ async function mail(re, since, ms = 6000) {
 	}
 	throw new Error(`no email matching ${re} in ${mailDir}`);
 }
-const codeOf = (text) => text.match(/code is ([A-Z0-9]{8})/)[1];
+const codeOf = (text) => text.match(/code is ([A-Z0-9]{10})/)[1];
 
 const suffix = Math.random().toString(36).slice(2, 6);
 const A = `mail_a_${suffix}`, B = `mail_b_${suffix}`;

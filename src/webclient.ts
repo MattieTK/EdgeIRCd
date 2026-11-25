@@ -46,6 +46,13 @@ function add(name, html) {
 function renderNav() {
   $("bufs").innerHTML = [...bufs.keys()].map((n) => '<button data-b="' + esc(n) + '" aria-current="' + (n === cur) + '">' + esc(n) + '</button>').join("");
 }
+// IRC nicks and channel names compare case-insensitively.
+const same = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+/** Close a channel window (after PART or KICK) and fall back to *status if it was open. */
+function closeBuf(name) {
+  for (const k of [...bufs.keys()]) if (same(k, name)) bufs.delete(k);
+  if (same(cur, name)) show("*status"); else renderNav();
+}
 function show(name) { cur = name; buf(name); renderNav(); $("log").innerHTML = bufs.get(name).join(""); $("log").scrollTop = 1e9; }
 $("bufs").onclick = (e) => { const b = e.target.closest("button"); if (b) show(b.dataset.b); };
 function parse(line) {
@@ -68,11 +75,19 @@ function onLine(line) {
       const text = m.p[1] || ""; const action = text.match(/^\\x01ACTION (.*)\\x01$/);
       add(m.nick && target ? target : "*status", action ? "* " + who + " " + esc(action[1]) : (m.cmd === "NOTICE" ? "-" + who + "- " : "&lt;" + who + "&gt; ") + esc(text)); return;
     }
-    case "JOIN": if (m.nick === me) show(m.p[0]); add(m.p[0], '<span class="sys">→ ' + who + ' joined</span>'); return;
-    case "PART": add(m.p[0], '<span class="sys">← ' + who + ' left ' + esc(m.p[1] || "") + '</span>'); if (m.nick === me) { bufs.delete(m.p[0]); show("*status"); } return;
-    case "KICK": add(m.p[0], '<span class="sys">' + who + ' kicked ' + esc(m.p[1]) + ' (' + esc(m.p[2] || "") + ')</span>'); return;
+    case "JOIN": if (same(m.nick, me)) show(m.p[0]); add(m.p[0], '<span class="sys">→ ' + who + ' joined</span>'); return;
+    case "PART":
+      if (same(m.nick, me)) { closeBuf(m.p[0]); add("*status", '<span class="sys">You left ' + esc(m.p[0]) + '</span>'); return; }
+      add(m.p[0], '<span class="sys">← ' + who + ' left ' + esc(m.p[1] || "") + '</span>'); return;
+    case "KICK":
+      if (same(m.p[1], me)) {
+        closeBuf(m.p[0]);
+        add("*status", '<span class="sys">You were kicked from ' + esc(m.p[0]) + ' by ' + who + (m.p[2] ? ' (' + esc(m.p[2]) + ')' : '') + '</span>');
+        return;
+      }
+      add(m.p[0], '<span class="sys">' + who + ' kicked ' + esc(m.p[1]) + ' (' + esc(m.p[2] || "") + ')</span>'); return;
     case "QUIT": for (const b of bufs.keys()) if (b.startsWith("#")) add(b, '<span class="sys">← ' + who + ' quit (' + esc(m.p[0] || "") + ')</span>'); return;
-    case "NICK": if (m.nick === me) { me = m.p[0]; $("status").textContent = "connected as " + me; } add(cur, '<span class="sys">' + who + ' is now ' + esc(m.p[0]) + '</span>'); return;
+    case "NICK": if (same(m.nick, me)) { me = m.p[0]; $("status").textContent = "connected as " + me; } add(cur, '<span class="sys">' + who + ' is now ' + esc(m.p[0]) + '</span>'); return;
     case "TOPIC": add(m.p[0], '<span class="sys">' + who + ' set the topic: ' + esc(m.p[1]) + '</span>'); return;
     case "332": add(m.p[1], '<span class="sys">Topic: ' + esc(m.p[2]) + '</span>'); return;
     case "353": add(m.p[2], '<span class="sys">Users: ' + esc(m.p[3]) + '</span>'); return;

@@ -10,6 +10,8 @@ export const MAX_MODES = 12;
 export const MAX_LIST_ENTRIES = 100;
 export const MAX_WATCH = 128;
 export const MAX_SILENCE = 15;
+/** Longest mask WHO will search for: room for nick!user@host with wildcards. */
+export const MAX_WHO_MASK = 128;
 
 export interface IrcMessage {
 	tags: Record<string, string>;
@@ -164,10 +166,52 @@ export async function* readLineBatches(
 	}
 }
 
-/** Glob match (`*`, `?`) under RFC 1459 casemapping. */
+/**
+ * Glob match (`*`, `?`) under RFC 1459 casemapping. One pass that only ever
+ * returns to the most recent `*`, so the cost is at most mask length times
+ * subject length. (A regular expression built from the mask could take
+ * seconds on a 20-byte mask.)
+ */
 export function matchMask(mask: string, subject: string): boolean {
-	const re = fold(mask).replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-	return new RegExp(`^${re}$`, "s").test(fold(subject));
+	const m = fold(mask);
+	const s = fold(subject);
+	let mi = 0;
+	let si = 0;
+	let star = -1; // position of the most recent `*` in the mask
+	let mark = 0; // subject position that `*` is currently assumed to end at
+	while (si < s.length) {
+		if (mi < m.length && m[mi] === "*") {
+			star = mi++;
+			mark = si;
+		} else if (mi < m.length && (m[mi] === "?" || m[mi] === s[si])) {
+			mi++;
+			si++;
+		} else if (star !== -1) {
+			mi = star + 1;
+			si = ++mark;
+		} else return false;
+	}
+	while (m[mi] === "*") mi++;
+	return mi === m.length;
+}
+
+/**
+ * The key that per-requester limits (login failures, emailed codes) count
+ * against: the client's address, with an IPv6 address reduced to its /64,
+ * since one host usually has the whole /64 to pick from.
+ */
+export function requesterKey(ip: string): string {
+	let a = ip.trim().toLowerCase();
+	const zone = a.indexOf("%");
+	if (zone !== -1) a = a.slice(0, zone);
+	if (!a.includes(":")) return a || "unknown";
+	const mapped = a.match(/^(?:0*:)*:?ffff:(\d+\.\d+\.\d+\.\d+)$/);
+	if (mapped) return mapped[1];
+	const [head, tail] = a.split("::");
+	const left = head ? head.split(":") : [];
+	const right = tail ? tail.split(":") : [];
+	const groups = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+	return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}::/64`;
 }
 
 /** Expand a partial ban mask: nick → nick!*@*, user@host → *!user@host. */

@@ -32,7 +32,9 @@ export default defineConfig({
 		observability: { enabled: true },
 		// The Worker holds each client connection for its whole life (relaying lines
 		// and doing TLS), so allow the maximum CPU time per invocation.
-		limits: { cpuMs: 300_000 },
+		// It also opens a WebSocket to each channel its user joins, and every open counts
+		// as a subrequest; the default allowance would run out on a very long connection.
+		limits: { cpuMs: 300_000, subrequests: 1_000_000 },
 		// Web client and IRC-over-WebSocket. Raw TCP is on irc.tk.gg via Spectrum (see README),
 		// which can't share a hostname with a Worker custom domain.
 		domains: ["webirc.tk.gg"],
@@ -56,6 +58,11 @@ export default defineConfig({
 			// IRC operator logins ("oper blocks"). Set with `cf` secrets or .dev.vars:
 			//   OPERS="admin:<password>:netadmin"   or JSON [{"name","password","class","mask"}]
 			OPERS: bindings.secret(),
+			// Key for host cloaks: users see a hash of each other's address made with this key
+			// instead of the address. At least 32 random characters (`openssl rand -hex 32`).
+			// Without it the server refuses connections. Changing it changes everyone's cloak,
+			// so bans on cloaked hosts stop matching.
+			CLOAK_KEY: bindings.secret(),
 			// NickServ email (address confirmation, password resets) via Cloudflare Email Service.
 			// EMAIL_FROM must be on a domain onboarded to Email Sending; set it to "" to turn email off.
 			// Locally, `cf dev` simulates sending and prints each message to the console.
@@ -67,6 +74,9 @@ export default defineConfig({
 			// "" means Let's Encrypt production. For testing, use
 			// https://acme-staging-v02.api.letsencrypt.org/directory (set it in .dev.vars).
 			ACME_DIRECTORY: bindings.text(""),
+			// "off" sends all channel traffic through members' sessions (one billed call per
+			// member per message) instead of the gateways' WebSockets to channels.
+			CHANNEL_SOCKETS: bindings.text("on"),
 			SERVER_NAME: bindings.text("irc.tk.gg"),
 			NETWORK_NAME: bindings.text("EdgeIRC"),
 			MOTD: bindings.text(

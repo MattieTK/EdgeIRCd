@@ -10,7 +10,11 @@ export const MAX_CODE_ATTEMPTS = 5;
 /** No 0/O or 1/I, so codes survive being read aloud or retyped. 256 % 32 == 0, so no modulo bias. */
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-export function newCode(length = 8): string {
+/**
+ * Ten characters is 50 bits. Wrong guesses don't cancel a code (that would let
+ * anyone cancel someone else's), so the length alone has to make guessing hopeless.
+ */
+export function newCode(length = 10): string {
 	return [...crypto.getRandomValues(new Uint8Array(length))].map((b) => ALPHABET[b % ALPHABET.length]).join("");
 }
 

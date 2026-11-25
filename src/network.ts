@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { OPER_CLASSES } from "./modes.ts";
-import { fold, matchMask } from "./protocol.ts";
+import { fold, matchMask, MAX_WHO_MASK } from "./protocol.ts";
 import type { OnlineInfo, Xline } from "./types.ts";
 
 type OnlineRow = {
@@ -17,10 +17,18 @@ type OnlineRow = {
 	connected_at: number;
 }
 
-/** NickServ email limits, per rolling hour. */
+/**
+ * NickServ email limits, per rolling hour. Confirmation and reset emails are
+ * counted apart: anyone can have a confirmation sent to any address (by
+ * registering a nick with it), and that mustn't use up the allowance for
+ * resets, which only ever go to an address its owner confirmed. The reset
+ * allowance per address is above what strangers can trigger for one account
+ * in a day (see Account), so they can't fill it.
+ */
 const MAIL_WINDOW_MS = 3600_000;
-const MAIL_PER_ADDRESS = 5;
+const MAIL_PER_ADDRESS: Record<MailKind, number> = { verify: 5, reset: 8 };
 const MAIL_PER_NETWORK = 300;
+type MailKind = "verify" | "reset";
 
 /**
  * The network's control plane: one object for things that are inherently
@@ -41,12 +49,23 @@ export class NetworkState extends DurableObject<Env> {
 		sql.exec("CREATE INDEX IF NOT EXISTS online_oper ON online (oper_class)");
 		sql.exec(`CREATE TABLE IF NOT EXISTS opers (
 			folded TEXT PRIMARY KEY, account TEXT NOT NULL, class TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL)`);
+		try {
+			// Which registration of the account name a grant is for (see Account). "" on grants from earlier versions.
+			sql.exec("ALTER TABLE opers ADD COLUMN account_id TEXT NOT NULL DEFAULT ''");
+		} catch {
+			// already present
+		}
 		sql.exec(`CREATE TABLE IF NOT EXISTS xlines (
 			type TEXT NOT NULL, folded TEXT NOT NULL, mask TEXT NOT NULL, reason TEXT NOT NULL,
 			set_by TEXT NOT NULL, set_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (type, folded))`);
 		sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
 		sql.exec("CREATE TABLE IF NOT EXISTS mail_log (address TEXT NOT NULL, at INTEGER NOT NULL)");
 		sql.exec("CREATE INDEX IF NOT EXISTS mail_log_address ON mail_log (address, at)");
+		try {
+			sql.exec("ALTER TABLE mail_log ADD COLUMN kind TEXT NOT NULL DEFAULT 'verify'");
+		} catch {
+			// already present
+		}
 		if (!this.getMeta("boot")) this.setMeta("boot", String(Date.now()));
 	}
 
@@ -57,15 +76,15 @@ export class NetworkState extends DurableObject<Env> {
 	 * each Account; this is the cross-account backstop so nobody can register
 	 * a pile of nicks to flood someone's inbox, plus a network-wide ceiling.
 	 */
-	async mailQuota(address: string): Promise<boolean> {
+	async mailQuota(address: string, kind: MailKind): Promise<boolean> {
 		const sql = this.ctx.storage.sql;
 		const now = Date.now();
 		const folded = address.toLowerCase();
 		sql.exec("DELETE FROM mail_log WHERE at < ?", now - MAIL_WINDOW_MS);
-		const toAddress = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM mail_log WHERE address = ?", folded).one().n;
-		const total = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM mail_log").one().n;
-		if (toAddress >= MAIL_PER_ADDRESS || total >= MAIL_PER_NETWORK) return false;
-		sql.exec("INSERT INTO mail_log (address, at) VALUES (?, ?)", folded, now);
+		const toAddress = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM mail_log WHERE address = ? AND kind = ?", folded, kind).one().n;
+		const total = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM mail_log WHERE kind = ?", kind).one().n;
+		if (toAddress >= MAIL_PER_ADDRESS[kind] || total >= MAIL_PER_NETWORK) return false;
+		sql.exec("INSERT INTO mail_log (address, at, kind) VALUES (?, ?, ?)", folded, now, kind);
 		return true;
 	}
 
@@ -118,6 +137,7 @@ export class NetworkState extends DurableObject<Env> {
 	/** WHO with a mask: matches nick, nick!user@host, host or realname. */
 	async findOnline(mask: string, includeInvisible: boolean, limit = 100): Promise<(OnlineInfo & { sessionId: string })[]> {
 		const out: (OnlineInfo & { sessionId: string })[] = [];
+		if (mask.length > MAX_WHO_MASK) return out;
 		for (const r of this.ctx.storage.sql.exec<OnlineRow>("SELECT * FROM online")) {
 			if (!includeInvisible && r.umodes.includes("i")) continue;
 			const full = `${r.nick}!${r.user}@${r.host}`;
@@ -130,21 +150,69 @@ export class NetworkState extends DurableObject<Env> {
 
 	// ── operators ─────────────────────────────────────────────────────────────
 
-	async operClassFor(account: string): Promise<string | null> {
-		return this.ctx.storage.sql.exec<{ class: string }>("SELECT class FROM opers WHERE folded = ?", fold(account)).toArray()[0]?.class ?? null;
+	/**
+	 * The oper grant for an account name, with the id of the registration it was
+	 * given to. A grant only counts for that registration: if the account is
+	 * dropped and the name registered again, the new owner doesn't inherit it.
+	 */
+	async operGrantFor(account: string): Promise<{ class: string; accountId: string } | null> {
+		const sql = this.ctx.storage.sql;
+		const row = sql
+			.exec<{ class: string; account_id: string; added_at: number }>("SELECT class, account_id, added_at FROM opers WHERE folded = ?", fold(account))
+			.toArray()[0];
+		if (!row) return null;
+		if (row.account_id) return { class: row.class, accountId: row.account_id };
+		// A grant from before ids existed: tie it to the account that has the name now. If there is
+		// none, or it was registered after the grant was made (so the grant was for an earlier,
+		// dropped registration of the name), the grant is removed.
+		const info = await this.env.ACCOUNTS.getByName(fold(account)).info();
+		if (!info || info.registeredAt > row.added_at) {
+			sql.exec("DELETE FROM opers WHERE folded = ? AND account_id = ''", fold(account));
+			return null;
+		}
+		sql.exec("UPDATE opers SET account_id = ? WHERE folded = ? AND account_id = ''", info.instance, fold(account));
+		return { class: row.class, accountId: info.instance };
 	}
 
-	async operGrant(account: string, operClass: string, by: string): Promise<boolean> {
-		if (!(operClass in OPER_CLASSES)) return false;
-		this.ctx.storage.sql.exec(
-			"INSERT OR REPLACE INTO opers (folded, account, class, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
-			fold(account), account, operClass, by, Date.now(),
+	async operGrant(account: string, accountId: string, operClass: string, by: string): Promise<boolean> {
+		if (!(operClass in OPER_CLASSES) || !accountId) return false;
+		const sql = this.ctx.storage.sql;
+		const before = sql.exec<{ class: string; account_id: string }>("SELECT class, account_id FROM opers WHERE folded = ?", fold(account)).toArray()[0];
+		sql.exec(
+			"INSERT OR REPLACE INTO opers (folded, account, class, added_by, added_at, account_id) VALUES (?, ?, ?, ?, ?, ?)",
+			fold(account), account, operClass, by, Date.now(), accountId,
 		);
+		// A changed grant doesn't leave the old class in a live session: they OPER again to get the new one.
+		if (before && (before.class !== operClass || before.account_id !== accountId)) await this.dropLiveOper(account);
 		return true;
 	}
 
-	async operRevoke(account: string): Promise<boolean> {
-		return this.ctx.storage.sql.exec("DELETE FROM opers WHERE folded = ?", fold(account)).rowsWritten > 0;
+	/** Remove a grant, and take oper status away from every session that is using it. */
+	async operRevoke(account: string): Promise<{ removed: boolean; deopered: number }> {
+		const removed = this.ctx.storage.sql.exec("DELETE FROM opers WHERE folded = ?", fold(account)).rowsWritten > 0;
+		return { removed, deopered: removed ? await this.dropLiveOper(account) : 0 };
+	}
+
+	/**
+	 * Ask every online oper to give up a grant. The grant's name is in the
+	 * session (operName), not in online.account: a client can OPER with a grant
+	 * without being logged in to that account, so every oper is asked.
+	 */
+	private async dropLiveOper(account: string): Promise<number> {
+		const rows = this.ctx.storage.sql.exec<OnlineRow>("SELECT * FROM online WHERE oper_class IS NOT NULL").toArray();
+		const results = await Promise.allSettled(rows.map((r) => this.stub(r.session_id).revokeOper(account)));
+		return results.filter((r) => r.status === "fulfilled" && r.value).length;
+	}
+
+	/** An account was dropped: log out the sessions that were identified to that registration of it. */
+	async logoutAccount(account: string, accountId: string): Promise<number> {
+		const folded = fold(account);
+		const rows = this.ctx.storage.sql
+			.exec<OnlineRow>("SELECT * FROM online WHERE account IS NOT NULL")
+			.toArray()
+			.filter((r) => fold(r.account ?? "") === folded);
+		const results = await Promise.allSettled(rows.map((r) => this.stub(r.session_id).accountDropped(account, accountId)));
+		return results.filter((r) => r.status === "fulfilled" && r.value).length;
 	}
 
 	async operList(): Promise<{ account: string; class: string; addedBy: string; addedAt: number }[]> {
@@ -204,9 +272,13 @@ export class NetworkState extends DurableObject<Env> {
 			.map((r) => ({ type: r.type, mask: r.mask, reason: r.reason, setBy: r.set_by, setAt: r.set_at, expiresAt: r.expires_at }));
 	}
 
-	/** Q-lines: forbidden nicks. */
-	async checkNick(nick: string): Promise<Xline | null> {
-		return this.findXline(["Q"], [nick]) ?? null;
+	/**
+	 * Q-lines: forbidden nicks. With `ip` (a connection that hasn't registered
+	 * yet), a Z-line on the address is reported as well, so a banned address
+	 * can't hold a nick while it puts off registering.
+	 */
+	async checkNick(nick: string, ip?: string): Promise<Xline | null> {
+		return (ip ? this.findXline(["Z"], [ip]) : undefined) ?? this.findXline(["Q"], [nick]) ?? null;
 	}
 
 	// ── notices ───────────────────────────────────────────────────────────────

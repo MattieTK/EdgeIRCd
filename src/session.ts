@@ -33,11 +33,13 @@ import {
 	MAX_SILENCE,
 	MAX_TARGETS,
 	MAX_WATCH,
+	MAX_WHO_MASK,
 	matchMask,
 	NICKLEN,
 	normalizeMask,
 	parse,
 	parseDuration,
+	requesterKey,
 	TOPICLEN,
 	validChannel,
 	validNick,
@@ -70,6 +72,7 @@ interface SessionState {
 	umodes: string[];
 	snomask: string;
 	account?: string;
+	accountId?: string;
 	operClass?: string;
 	operName?: string;
 	away?: string;
@@ -91,6 +94,9 @@ interface OperBlock {
 }
 
 const NICK_PROTECT_MS = 60_000;
+/** How long a connection has to finish registering (NICK, USER and any CAP/SASL exchange) before it's closed. */
+const REGISTRATION_TIMEOUT_MS = 60_000;
+const MIN_CLOAK_KEY = 32;
 /** WHOIS idle time is saved at most this often, so chatting doesn't write storage on every message. */
 const IDLE_SAVE_MS = 60_000;
 const MAX_MAIL_PER_SESSION = 5;
@@ -131,6 +137,8 @@ export class IrcSession extends DurableObject<Env> {
 	private umodes = new Set<string>();
 	private snomask = "";
 	private account?: string;
+	/** Which registration of the account name this connection logged in to (see Account). */
+	private accountId?: string;
 	private operClass?: string;
 	private operName?: string;
 	private away?: string;
@@ -155,6 +163,8 @@ export class IrcSession extends DurableObject<Env> {
 	private chain: Promise<void> = Promise.resolve();
 	private saved = "";
 	private savedLastMessageAt = 0;
+	/** What the gateway was last told about +d and server-time (see syncGateway). */
+	private gatewayFlags = "";
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -186,6 +196,10 @@ export class IrcSession extends DurableObject<Env> {
 	private get network() {
 		return this.env.NETWORK.getByName("global");
 	}
+	/** Who this client is for per-requester limits on logins and emailed codes. */
+	private get requester() {
+		return requesterKey(this.realIp);
+	}
 
 	// ── connection entry points ───────────────────────────────────────────────
 
@@ -195,13 +209,25 @@ export class IrcSession extends DurableObject<Env> {
 			return new Response("Expected WebSocket", { status: 426 });
 		}
 		if (!this.closed || this.ctx.getWebSockets().length) return new Response("Already attached", { status: 409 });
-		this.realIp = stripPort(request.headers.get("X-Client-Address") ?? "") || "unknown";
-		this.host = await cloak(this.realIp, this.env.SERVER_NAME);
+		const realIp = stripPort(request.headers.get("X-Client-Address") ?? "") || "unknown";
+		let host: string;
+		try {
+			host = await cloak(realIp, (this.env as unknown as { CLOAK_KEY?: string }).CLOAK_KEY);
+		} catch (err) {
+			// Without the key there's no safe host to show, so nobody is let in.
+			console.error("refusing connection:", err instanceof Error ? err.message : err);
+			return new Response("Server is not configured", { status: 503 });
+		}
+		if (!this.closed || this.ctx.getWebSockets().length) return new Response("Already attached", { status: 409 });
+		this.realIp = realIp;
+		this.host = host;
 		this.secure = request.headers.get("X-Client-Secure") || undefined;
 		this.closed = false;
 		this.signonAt = this.lastMessageAt = Date.now();
 		const { 0: gateway, 1: ws } = new WebSocketPair();
 		this.ctx.acceptWebSocket(ws);
+		// Until the client registers, the alarm is its deadline for doing so (see alarm).
+		await this.ctx.storage.setAlarm(Date.now() + REGISTRATION_TIMEOUT_MS);
 		this.persist();
 		return new Response(null, { status: 101, webSocket: gateway });
 	}
@@ -236,8 +262,18 @@ export class IrcSession extends DurableObject<Env> {
 		if (!this.closed && !this.ctx.getWebSockets().length) await this.teardown("Connection lost");
 	}
 
-	/** NickServ nick protection: rename a user who didn't identify in time. */
+	/**
+	 * Before registration: the deadline for registering. A connection that only
+	 * sends NICK would otherwise hold that nick for as long as it answers PING,
+	 * without ever being checked against bans or nick protection.
+	 * After registration: NickServ nick protection, which renames a user who
+	 * didn't identify in time.
+	 */
 	async alarm(): Promise<void> {
+		if (!this.registered) {
+			await this.teardown("Registration timeout");
+			return;
+		}
 		const nick = this.protectNick;
 		this.protectNick = undefined;
 		if (this.connected() && nick && this.nick === nick && !(this.account && fold(this.account) === fold(nick))) {
@@ -271,7 +307,7 @@ export class IrcSession extends DurableObject<Env> {
 			secure: this.secure, realIp: this.realIp, host: this.host, nick: this.nick, user: this.user, realname: this.realname,
 			registered: this.registered, capNegotiating: this.capNegotiating, caps: [...this.caps], saslBuffer: this.saslBuffer,
 			saslMech: this.saslMech, passArg: this.passArg, umodes: [...this.umodes], snomask: this.snomask, account: this.account,
-			operClass: this.operClass, operName: this.operName, away: this.away, shunned: this.shunned,
+			accountId: this.accountId, operClass: this.operClass, operName: this.operName, away: this.away, shunned: this.shunned,
 			channels: [...this.channels], watching: [...this.watching], monitoring: [...this.monitoring], silence: this.silence,
 			signonAt: this.signonAt, protectNick: this.protectNick, mailSends: this.mailSends,
 		};
@@ -294,6 +330,7 @@ export class IrcSession extends DurableObject<Env> {
 		this.umodes = new Set(s.umodes);
 		this.snomask = s.snomask;
 		this.account = s.account;
+		this.accountId = s.accountId;
 		this.operClass = s.operClass;
 		this.operName = s.operName;
 		this.away = s.away;
@@ -305,11 +342,13 @@ export class IrcSession extends DurableObject<Env> {
 		this.signonAt = s.signonAt;
 		this.protectNick = s.protectNick;
 		this.mailSends = s.mailSends;
+		this.gatewayFlags = this.flagsForGateway(); // it was told whenever they changed
 	}
 
 	/** Save state if it changed, so it survives hibernation. Cheap when nothing changed. */
 	private persist() {
 		if (this.closed) return;
+		this.syncGateway();
 		const data = JSON.stringify(this.snapshot());
 		if (data === this.saved && this.lastMessageAt - this.savedLastMessageAt < IDLE_SAVE_MS) return;
 		this.ctx.storage.sql.exec(
@@ -327,18 +366,32 @@ export class IrcSession extends DurableObject<Env> {
 	 * `channelMessage` marks channel PRIVMSG/NOTICE lines (all of them, or per
 	 * line when a channel batches several), which deaf users (+d) don't get.
 	 */
-	async deliver(lines: string[], channelMessage: boolean | boolean[] = false): Promise<boolean> {
-		if (!this.connected()) return false;
+	async deliver(lines: string[], channelMessage: boolean | boolean[] = false, event?: string): Promise<boolean> {
+		// A connection that hasn't finished registering isn't a user: nothing is addressed to it.
+		if (!this.connected() || !this.registered) return false;
 		if (this.umodes.has("d")) {
 			lines = Array.isArray(channelMessage) ? lines.filter((_, i) => !channelMessage[i]) : channelMessage ? [] : lines;
 		}
-		this.emit(lines);
+		// `event` names a QUIT or NICK that may also reach the client through a
+		// channel's socket; the gateway shows whichever copy arrives first.
+		if (event) this.control({ l: lines, e: event });
+		else this.emit(lines);
 		return true;
+	}
+
+	/**
+	 * Called by a channel when the gateway's socket to it opens: every line the
+	 * channel sent through this session has been written, so the gateway can
+	 * start reading the socket.
+	 */
+	async channelSynced(foldedChannel: string, token: string): Promise<void> {
+		if (this.connected()) this.control({ s: [foldedChannel, token] });
 	}
 
 	/** A private PRIVMSG/NOTICE. Applies +D, +R, +T and SILENCE. */
 	async deliverPrivate(line: string, sender: SenderInfo, privmsg: boolean, ctcp: boolean): Promise<PrivateDelivery> {
-		if (!this.connected()) return { delivered: false };
+		// Not delivered to a connection still in its handshake: the sender gets "no such nick".
+		if (!this.connected() || !this.registered) return { delivered: false };
 		const senderNick = sender.prefix.split("!")[0];
 		const refuse = (code: string, text: string) => ({
 			delivered: true,
@@ -355,9 +408,38 @@ export class IrcSession extends DurableObject<Env> {
 		return { delivered: true, away: privmsg ? this.away : undefined };
 	}
 
-	/** Liveness probe used by the nick registry to reclaim stale nicks. */
-	async holdsNick(folded: string): Promise<boolean> {
-		return this.connected() && !!this.nick && fold(this.nick) === folded;
+	/**
+	 * Liveness probe used by the nick registry to reclaim stale nicks. With
+	 * `asUser`, a connection that hasn't finished registering doesn't count.
+	 */
+	async holdsNick(folded: string, asUser = false): Promise<boolean> {
+		return this.connected() && !!this.nick && fold(this.nick) === folded && (!asUser || this.registered);
+	}
+
+	/**
+	 * Called by the network when an OperServ grant is removed or changed: a
+	 * session that became an operator with that grant stops being one.
+	 */
+	async revokeOper(account: string): Promise<boolean> {
+		if (!this.operClass || !this.operName || fold(this.operName) !== fold(account) || !this.connected()) return false;
+		// An OPERS block wins over a grant of the same name (see onOper), so that login isn't from the grant.
+		if (operBlocks(this.env).some((b) => fold(b.name) === fold(account))) return false;
+		const lost = [..."osqHWI"].filter((m) => this.umodes.has(m)).join("");
+		this.deoper();
+		if (lost) this.send(fmt(this.prefix, "MODE", this.me, `-${lost}`));
+		this.serverNoticeNow("Your IRC operator access has been removed.");
+		this.persist();
+		return true;
+	}
+
+	/** Called by the network when an account is dropped: a session logged in to that registration is logged out. */
+	async accountDropped(account: string, accountId: string): Promise<boolean> {
+		if (!this.account || fold(this.account) !== fold(account) || !this.connected()) return false;
+		if (this.accountId && this.accountId !== accountId) return false; // logged in to a later registration of the name
+		await this.logout();
+		this.svc("NickServ", `The account ${account} has been dropped. You have been logged out.`);
+		this.persist();
+		return true;
 	}
 
 	async alive(): Promise<boolean> {
@@ -366,7 +448,9 @@ export class IrcSession extends DurableObject<Env> {
 
 	/** Called by a channel after this user was kicked. */
 	async channelGone(foldedChannel: string): Promise<void> {
-		if (this.channels.delete(foldedChannel)) this.persist();
+		if (!this.channels.delete(foldedChannel)) return;
+		this.control({ k: foldedChannel });
+		this.persist();
 	}
 
 	/** Called by a channel when this user's rank, or the channel's secrecy, changes. */
@@ -444,8 +528,8 @@ export class IrcSession extends DurableObject<Env> {
 					const f = fold(name);
 					if (this.channels.has(f)) continue;
 					const res = await this.channel(f).join(this.actor(), name, undefined, true);
-					if (res.ok) this.channels.set(f, { name, prefix: rankSymbol(res.ranks), secret: !!res.secret });
 					this.send(...res.lines);
+					if (res.ok) this.joined(f, { name, prefix: rankSymbol(res.ranks), secret: !!res.secret });
 				}
 				this.serverNoticeNow(`You were forced to join ${args[0]}`);
 				return null;
@@ -486,11 +570,13 @@ export class IrcSession extends DurableObject<Env> {
 
 		if (this.registered && nick) {
 			// Tell every peer exactly once, even if we share several channels.
+			// Each channel tells the members it has sockets for and returns the rest.
 			const peers = new Set<string>();
-			const results = await Promise.allSettled(chans.map((c) => this.channel(c).quit(this.id)));
-			for (const r of results) if (r.status === "fulfilled") r.value.peers.forEach((p) => peers.add(p));
 			const quitLine = fmt(this.prefix, "QUIT", reason);
-			await Promise.allSettled([...peers].map((p) => this.session(p).deliver([quitLine])));
+			const event = crypto.randomUUID();
+			const results = await Promise.allSettled(chans.map((c) => this.channel(c).quit(this.id, quitLine, event)));
+			for (const r of results) if (r.status === "fulfilled") r.value.peers.forEach((p) => peers.add(p));
+			await Promise.allSettled([...peers].map((p) => this.session(p).deliver([quitLine], false, event)));
 			await Promise.allSettled([
 				this.network.disconnect(this.id),
 				...[...this.watching].map((n) => nickShard(this.env, n).watch(n, this.id, "watch", false)),
@@ -520,10 +606,6 @@ export class IrcSession extends DurableObject<Env> {
 
 	private emit(lines: string[]) {
 		if (this.closed || !lines.length) return;
-		if (this.caps.has("server-time")) {
-			const tag = `@time=${new Date().toISOString()} `;
-			lines = lines.map((l) => (l.startsWith("@") ? l : tag + l));
-		}
 		this.outbox.push(...lines);
 		if (!this.flushQueued) {
 			// Everything written in this turn goes to the gateway as one message.
@@ -538,6 +620,31 @@ export class IrcSession extends DurableObject<Env> {
 		const lines = this.outbox;
 		this.outbox = [];
 		this.toGateway({ l: lines });
+	}
+
+	/** Send the gateway something other than plain lines, after the lines already queued. */
+	private control(msg: object) {
+		if (this.closed) return;
+		this.flush();
+		this.toGateway(msg);
+	}
+
+	/** Record a joined channel and have the gateway open its socket to it. */
+	private joined(folded: string, view: ChannelView) {
+		this.channels.set(folded, view);
+		this.control({ j: folded });
+	}
+
+	/** What the gateway applies to lines itself: d drops channel messages (+d), t adds server-time tags. */
+	private flagsForGateway() {
+		return (this.umodes.has("d") ? "d" : "") + (this.caps.has("server-time") ? "t" : "");
+	}
+
+	private syncGateway() {
+		const flags = this.flagsForGateway();
+		if (flags === this.gatewayFlags) return;
+		this.gatewayFlags = flags;
+		this.control({ f: flags });
 	}
 
 	private toGateway(msg: object) {
@@ -869,9 +976,9 @@ export class IrcSession extends DurableObject<Env> {
 			return this.num("904", "SASL authentication failed");
 		}
 		const [, authcid = "", password = ""] = decoded.split("\0");
-		const res = await this.env.ACCOUNTS.getByName(fold(authcid)).verify(password);
+		const res = await this.env.ACCOUNTS.getByName(fold(authcid)).verify(password, this.requester);
 		if (!res.ok || !res.name) return this.num("904", "SASL authentication failed");
-		await this.login(res.name);
+		await this.login(res.name, res.instance);
 		this.num("903", "SASL authentication successful");
 	}
 
@@ -897,6 +1004,7 @@ export class IrcSession extends DurableObject<Env> {
 			return this.teardown(`${XLINE_NAMES[ban.type]}: ${ban.reason}`);
 		}
 		this.shunned = shunned;
+		await this.ctx.storage.deleteAlarm(); // registered in time
 
 		const s = this.server;
 		const n = this.nick;
@@ -929,8 +1037,8 @@ export class IrcSession extends DurableObject<Env> {
 		// PASS account:password (or PASS password for the current nick) logs in to NickServ.
 		if (this.passArg && !this.account) {
 			const [acct, pw] = this.passArg.includes(":") ? this.passArg.split(/:(.*)/s) : [n, this.passArg];
-			const res = await this.env.ACCOUNTS.getByName(fold(acct)).verify(pw ?? "");
-			if (res.ok && res.name) await this.login(res.name);
+			const res = await this.env.ACCOUNTS.getByName(fold(acct)).verify(pw ?? "", this.requester);
+			if (res.ok && res.name) await this.login(res.name, res.instance);
 			else this.svc("NickServ", `PASS login failed: ${res.error ?? "invalid credentials"}`);
 		}
 		this.passArg = undefined;
@@ -984,7 +1092,14 @@ export class IrcSession extends DurableObject<Env> {
 		if (RESERVED_NICKS.includes(fold(newNick))) return err("432", newNick, "Erroneous Nickname: Reserved for network services");
 		if (this.nick === newNick) return;
 		if (!forced && !this.operClass) {
-			const q = await this.network.checkNick(newNick).catch(() => null);
+			// Before registration this also checks the address against Z-lines: the full ban
+			// check only runs at registration, which a banned client could put off while holding a nick.
+			const q = await this.network.checkNick(newNick, this.registered ? undefined : this.realIp).catch(() => null);
+			if (q?.type === "Z") {
+				this.num("465", `You are banned from this network: ${q.reason}`);
+				await this.teardown(`${XLINE_NAMES.Z}: ${q.reason}`);
+				return "Banned";
+			}
 			if (q) {
 				this.snotice("G", `Forbidding Q-lined nick ${newNick} from ${this.prefix}`);
 				return err("432", newNick, `Erroneous Nickname: ${q.reason}`);
@@ -1016,10 +1131,11 @@ export class IrcSession extends DurableObject<Env> {
 
 		const line = fmt(oldPrefix, "NICK", newNick);
 		const peers = new Set<string>();
-		const results = await Promise.allSettled([...this.channels.keys()].map((c) => this.channel(c).rename(this.id, newNick!)));
+		const event = crypto.randomUUID();
+		const results = await Promise.allSettled([...this.channels.keys()].map((c) => this.channel(c).rename(this.id, newNick!, line, event)));
 		for (const r of results) if (r.status === "fulfilled") r.value.peers.forEach((p) => peers.add(p));
 		this.send(line);
-		for (const p of peers) this.session(p).deliver([line]).catch(() => {});
+		for (const p of peers) this.session(p).deliver([line], false, event).catch(() => {});
 
 		if (old && !caseOnly)
 			void nickShard(this.env, old).release(old, this.id, { user: this.user ?? "", host: this.host, realname: this.realname }).catch(() => {});
@@ -1059,13 +1175,14 @@ export class IrcSession extends DurableObject<Env> {
 		await this.ctx.storage.deleteAlarm();
 	}
 
-	private async login(account: string) {
+	private async login(account: string, accountId: string | undefined) {
 		this.account = account;
+		this.accountId = accountId;
 		this.num("900", this.nick ? this.prefix : "*", account, `You are now logged in as ${account}`);
 		if (this.nick && fold(this.nick) === fold(account)) await this.stopNickProtection();
 		if (this.registered) {
 			this.syncRegisteredMode();
-			this.syncMember({ account });
+			this.syncMember({ account, accountId });
 			void this.network.update(this.id, { account }).catch(() => {});
 		}
 		void this.env.ACCOUNTS.getByName(fold(account)).touch().catch(() => {});
@@ -1073,10 +1190,22 @@ export class IrcSession extends DurableObject<Env> {
 
 	private async logout() {
 		this.account = undefined;
+		this.accountId = undefined;
 		this.num("901", this.prefix, "You are now logged out");
 		this.syncRegisteredMode();
-		this.syncMember({ account: "" });
+		this.syncMember({ account: "", accountId: "" });
 		void this.network.update(this.id, { account: "" }).catch(() => {});
+	}
+
+	/** This connection's login was to a registration of the name that has since been dropped. */
+	private async loginGone() {
+		if (this.account) await this.logout();
+		this.svc("NickServ", "The account you were logged in to no longer exists. You have been logged out.");
+	}
+
+	/** End what a dropped account was holding: its oper grant and the logins of other connections. */
+	private async endAccount(name: string, accountId: string) {
+		await Promise.allSettled([this.network.operRevoke(name), this.network.logoutAccount(name, accountId)]);
 	}
 
 	// ── channels ──────────────────────────────────────────────────────────────
@@ -1094,8 +1223,8 @@ export class IrcSession extends DurableObject<Env> {
 				if (this.channels.has(f)) return;
 				if (this.channels.size >= MAX_CHANNELS_PER_USER) return this.num("405", name, "You have joined too many channels");
 				const res = await this.channel(f).join(this.actor(), name, keyList[i] || undefined);
-				if (res.ok) this.channels.set(f, { name, prefix: rankSymbol(res.ranks), secret: !!res.secret });
 				this.send(...res.lines);
+				if (res.ok) this.joined(f, { name, prefix: rankSymbol(res.ranks), secret: !!res.secret });
 			}),
 		);
 	}
@@ -1104,8 +1233,8 @@ export class IrcSession extends DurableObject<Env> {
 		for (const name of target.split(",")) {
 			const f = fold(name);
 			const res = await this.channel(f).part(this.id, this.me, name, reason);
-			this.channels.delete(f);
 			this.send(...res.lines);
+			if (this.channels.delete(f)) this.control({ x: f });
 		}
 	}
 
@@ -1128,7 +1257,10 @@ export class IrcSession extends DurableObject<Env> {
 
 	private async onInvite(nick: string, chan: string) {
 		const sid = await nickShard(this.env, nick).lookup(nick);
-		if (!sid) return this.num("401", nick, "No such nick/channel");
+		// A connection that holds the nick but hasn't registered isn't a user yet.
+		if (!sid || !(await this.session(sid).holdsNick(fold(nick), true).catch(() => false))) {
+			return this.num("401", nick, "No such nick/channel");
+		}
 		const res = await this.channel(fold(chan)).invite(this.actor(), chan, nick);
 		this.send(...res.lines);
 		if (res.ok) await this.session(sid).deliver([fmt(this.prefix, "INVITE", nick, chan)]).catch(() => {});
@@ -1309,11 +1441,11 @@ export class IrcSession extends DurableObject<Env> {
 				if (this.account) return say(`You are already logged in as ${this.account}.`);
 				if (password.length < 5 || fold(password) === fold(nick)) return say("Please choose a stronger password (at least 5 characters, not your nick).");
 				if (email && !validEmail(email)) return say(`${email} is not a valid email address.`);
-				const res = await acct(nick).register(nick, password, email);
+				const res = await acct(nick).register(nick, password, email, this.requester);
 				if (!res.ok) return say(res.error ?? "Registration failed.");
 				say(`Nickname ${nick} registered. Remember your password: you need it to IDENTIFY.`);
 				this.snotice("j", `Nick ${nick} registered by ${this.prefix}`);
-				await this.login(nick);
+				await this.login(nick, res.instance);
 				if (!mailEnabled(this.env)) return;
 				if (!email) return say("Tip: add an email with SET EMAIL <address> so you can reset your password if you forget it.");
 				return this.mailCode(nick, "verify", (to) => [
@@ -1324,8 +1456,8 @@ export class IrcSession extends DurableObject<Env> {
 			case "CONFIRM": {
 				if (!this.account) return say("You must be identified to use CONFIRM.");
 				if (!args[0]) return say("Syntax: CONFIRM <code>  (the code from your email)");
-				const res = await acct(this.account).confirm(args[0]);
-				if (!res.ok) return say(res.error);
+				const res = await acct(this.account).confirm(this.accountId, args[0], this.requester);
+				if (!res.ok) return res.gone ? this.loginGone() : say(res.error);
 				this.snotice("j", `Email for ${this.account} confirmed by ${this.prefix}`);
 				return say(`Your email address ${res.email} is confirmed.`);
 			}
@@ -1348,14 +1480,14 @@ export class IrcSession extends DurableObject<Env> {
 					]);
 				}
 				if (newPassword.length < 5 || fold(newPassword) === fold(target)) return say("Please choose a stronger password (at least 5 characters, not your nick).");
-				const res = await acct(target).resetPassword(code, newPassword);
+				const res = await acct(target).resetPassword(code, newPassword, this.requester);
 				if (!res.ok) {
 					this.snotice("o", `Failed RESETPASS for ${target} by ${this.prefix}`);
 					return say(res.error);
 				}
 				this.snotice("o", `Password for ${res.name} reset by ${this.prefix}`);
 				say(`Your password has been reset. You are now identified as ${res.name}.`);
-				if (!this.account || fold(this.account) !== fold(res.name)) await this.login(res.name);
+				if (!this.account || fold(this.account) !== fold(res.name) || this.accountId !== res.instance) await this.login(res.name, res.instance);
 				return;
 			}
 			case "IDENTIFY":
@@ -1363,13 +1495,15 @@ export class IrcSession extends DurableObject<Env> {
 			case "LOGIN": {
 				const [account, password] = args.length >= 2 ? args : [nick, args[0]];
 				if (!password) return say("Syntax: IDENTIFY [account] <password>");
-				if (this.account && fold(this.account) === fold(account)) return say(`You are already identified as ${this.account}.`);
-				const res = await acct(account).verify(password);
+				if (this.account && fold(this.account) === fold(account) && (await acct(account).holds(this.accountId))) {
+					return say(`You are already identified as ${this.account}.`);
+				}
+				const res = await acct(account).verify(password, this.requester);
 				if (!res.ok || !res.name) {
 					this.snotice("o", `Failed IDENTIFY for ${account} by ${this.prefix}`);
 					return say(res.error ?? "Invalid password.");
 				}
-				await this.login(res.name);
+				await this.login(res.name, res.instance);
 				return say(`Password accepted - you are now recognized as ${res.name}.`);
 			}
 			case "LOGOUT":
@@ -1390,8 +1524,8 @@ export class IrcSession extends DurableObject<Env> {
 					if (info.email) say(`       Email: ${info.email}${info.emailVerified || !mailEnabled(this.env) ? "" : " (unconfirmed)"}`);
 					if (info.pendingEmail) say(`   New email: ${info.pendingEmail} (waiting for CONFIRM)`);
 				}
-				const operClass = await this.network.operClassFor(info.name);
-				if (operClass) say(`  Oper class: ${operClass}`);
+				const grant = await this.network.operGrantFor(info.name);
+				if (grant && grant.accountId === info.instance) say(`  Oper class: ${grant.class}`);
 				return;
 			}
 			case "GHOST":
@@ -1399,9 +1533,10 @@ export class IrcSession extends DurableObject<Env> {
 			case "RELEASE": {
 				const [target, password] = args;
 				if (!target) return say(`Syntax: ${cmd} <nick> [password]`);
-				const owns = !!this.account && fold(this.account) === fold(target);
+				// Being logged in to the name only counts if it's still the same registration of it.
+				const owns = !!this.account && fold(this.account) === fold(target) && (await acct(target).holds(this.accountId));
 				if (!owns) {
-					const res = password ? await acct(target).verify(password) : { ok: false };
+					const res = password ? await acct(target).verify(password, this.requester) : { ok: false };
 					if (!res.ok) return say("Access denied.");
 				}
 				const sid = await nickShard(this.env, target).lookup(target);
@@ -1416,13 +1551,14 @@ export class IrcSession extends DurableObject<Env> {
 				const option = (args[0] ?? "").toUpperCase();
 				if (option === "PASSWORD" && args[1]) {
 					if (args[1].length < 5 || fold(args[1]) === fold(this.account)) return say("Please choose a stronger password (at least 5 characters, not your nick).");
-					await acct(this.account).setPassword(args[1]);
-					return say("Password changed.");
+					const res = await acct(this.account).setPassword(this.accountId, args[1]);
+					return res.ok ? say("Password changed.") : this.loginGone();
 				}
 				if (option === "EMAIL" && args[1]) {
 					const email = args[1].toUpperCase() === "NONE" ? "" : args[1];
 					if (email && !validEmail(email)) return say(`${email} is not a valid email address.`);
-					const res = await acct(this.account).setEmail(email);
+					const res = await acct(this.account).setEmail(this.accountId, email);
+					if (!res.ok) return this.loginGone();
 					if (!email) return say("Your email address has been removed. You won't be able to reset your password by email.");
 					if (!mailEnabled(this.env)) return say(`Email changed to ${email}.`);
 					return this.mailCode(this.account, "verify", (to) => [
@@ -1436,17 +1572,20 @@ export class IrcSession extends DurableObject<Env> {
 			case "DROP": {
 				const servicesAdmin = hasPriv(this.operClass, "services");
 				if (servicesAdmin && args[0] && !args[1] && fold(args[0]) !== fold(this.account ?? "")) {
-					if (!(await acct(args[0]).exists())) return say(`${args[0]} is not registered.`);
-					await acct(args[0]).drop();
+					const res = await acct(args[0]).drop();
+					if (!res.ok) return say(`${args[0]} is not registered.`);
+					await this.endAccount(args[0], res.instance);
 					this.snotice("j", `Nick ${args[0]} dropped by services admin ${nick}`);
 					return say(`${args[0]} has been dropped.`);
 				}
 				if (!this.account) return say("You must be identified to drop your nick.");
-				const res = await acct(this.account).verify(args[0] ?? "");
-				if (!res.ok) return say("Syntax: DROP <password>  (password incorrect)");
 				const dropped = this.account;
-				await acct(dropped).drop();
+				const check = await acct(dropped).verify(args[0] ?? "", this.requester);
+				if (!check.ok) return say("Syntax: DROP <password>  (password incorrect)");
+				const res = await acct(dropped).drop(this.accountId ?? "");
+				if (!res.ok) return this.loginGone();
 				await this.logout();
+				await this.endAccount(dropped, res.instance);
 				this.snotice("j", `Nick ${dropped} dropped by ${this.prefix}`);
 				return say(`${dropped} has been dropped.`);
 			}
@@ -1460,11 +1599,14 @@ export class IrcSession extends DurableObject<Env> {
 		const say = (t: string) => this.svc("NickServ", t);
 		if (this.mailSends >= MAX_MAIL_PER_SESSION) return say("You have requested too many emails from this connection.");
 		this.mailSends++;
-		const res: MailResult = await this.env.ACCOUNTS.getByName(fold(account)).sendCode(purpose, this.prefix);
-		if (!res.ok) return say(`No email was sent: ${res.error}`);
+		const mine = !!this.account && fold(this.account) === fold(account);
+		const res: MailResult = await this.env.ACCOUNTS.getByName(fold(account)).sendCode(purpose, this.prefix, {
+			requester: this.requester,
+			instance: mine ? this.accountId : undefined,
+		});
+		if (!res.ok) return res.gone ? this.loginGone() : say(`No email was sent: ${res.error}`);
 		// The account owner sees their own address; anyone else only a masked one.
-		const self = !!this.account && fold(this.account) === fold(account);
-		done(self ? res.to : res.masked).forEach(say);
+		done(res.own ? res.to : res.masked).forEach(say);
 	}
 
 	private async operserv(cmd: string, args: string[]) {
@@ -1506,17 +1648,22 @@ export class IrcSession extends DurableObject<Env> {
 				const [, account, operClass] = args;
 				if (sub === "ADD") {
 					if (!account || !operClass) return say(`Syntax: OPER ADD <account> <${Object.keys(OPER_CLASSES).join("|")}>`);
-					if (!(await this.env.ACCOUNTS.getByName(fold(account)).exists())) return say(`${account} is not a registered account.`);
-					if (!(await this.network.operGrant(account, operClass.toLowerCase(), this.operName ?? this.me)))
+					// The grant is for this registration of the name: it ends if the account is dropped.
+					const info = await this.env.ACCOUNTS.getByName(fold(account)).info();
+					if (!info) return say(`${account} is not a registered account.`);
+					if (!(await this.network.operGrant(info.name, info.instance, operClass.toLowerCase(), this.operName ?? this.me)))
 						return say(`Unknown class ${operClass}. Classes: ${Object.keys(OPER_CLASSES).join(", ")}`);
 					this.snotice("s", `${this.nick} granted ${operClass} to account ${account}`);
 					return say(`${account} may now /OPER ${account} <their NickServ password> as ${operClass}.`);
 				}
 				if (sub === "DEL") {
 					if (!account) return say("Syntax: OPER DEL <account>");
-					const ok = await this.network.operRevoke(account);
-					if (ok) this.snotice("s", `${this.nick} revoked oper from account ${account}`);
-					return say(ok ? `Oper grant for ${account} removed.` : `${account} has no oper grant.`);
+					const res = await this.network.operRevoke(account);
+					if (!res.removed) return say(`${account} has no oper grant.`);
+					this.snotice("s", `${this.nick} revoked oper from account ${account}`);
+					say(`Oper grant for ${account} removed.`);
+					if (res.deopered) say(`${res.deopered} connection${res.deopered === 1 ? " that was" : "s that were"} using it ${res.deopered === 1 ? "is" : "are"} no longer an operator.`);
+					return;
 				}
 				return say("Syntax: OPER ADD|DEL|LIST");
 			}
@@ -1555,12 +1702,14 @@ export class IrcSession extends DurableObject<Env> {
 			if (safeEqual(password, block.password)) operClass = block.class;
 		} else {
 			// Accounts granted oper via OperServ authenticate with their NickServ password.
-			const granted = await this.network.operClassFor(name);
+			const granted = await this.network.operGrantFor(name);
 			if (!granted) {
 				this.snotice("o", `Failed OPER attempt by ${this.prefix} [${name}] (unknown oper)`);
 				return this.num("491", "No O-lines for your host");
 			}
-			if ((await this.env.ACCOUNTS.getByName(fold(name)).verify(password)).ok) operClass = granted;
+			// The password must be that of the registration the grant was given to, not just of the name.
+			const res = await this.env.ACCOUNTS.getByName(fold(name)).verify(password, this.requester);
+			if (res.ok && res.instance === granted.accountId) operClass = granted.class;
 		}
 		if (!operClass || !OPER_CLASSES[operClass]) {
 			this.snotice("o", `Failed OPER attempt by ${this.prefix} [${name}] (password incorrect)`);
@@ -1687,6 +1836,8 @@ export class IrcSession extends DurableObject<Env> {
 			if (info) this.num("352", "*", info.user, info.host, this.server, info.nick, (info.away ? "G" : "H") + (info.operClass ? "*" : ""), `0 ${info.realname}`);
 			return this.num("315", mask, "End of /WHO list.");
 		}
+		// A mask search scans everyone online inside the one network object, so keep what it's asked to match short.
+		if (mask.length > MAX_WHO_MASK) return this.num("315", mask.slice(0, MAX_WHO_MASK), "End of /WHO list.");
 		const see = hasPriv(this.operClass, "see");
 		for (const u of await this.network.findOnline(mask, see)) {
 			this.num("352", "*", u.user, u.host, this.server, u.nick, "H" + (u.operClass && !u.umodes.includes("H") ? "*" : ""), `0 ${u.realname}`);
@@ -1768,7 +1919,7 @@ export class IrcSession extends DurableObject<Env> {
 			nicks.slice(0, 32).map(async (n) => {
 				if (serviceName(n)) return n;
 				const sid = await nickShard(this.env, n).lookup(n);
-				return sid && (await this.session(sid).holdsNick(fold(n)).catch(() => false)) ? n : null;
+				return sid && (await this.session(sid).holdsNick(fold(n), true).catch(() => false)) ? n : null;
 			}),
 		);
 		this.num("303", online.filter(Boolean).join(" "));
@@ -1886,6 +2037,7 @@ export class IrcSession extends DurableObject<Env> {
 			host: this.host,
 			realname: this.realname,
 			account: this.account,
+			accountId: this.accountId,
 			operClass: this.operClass,
 			away: this.away,
 			unkickable: this.umodes.has("q"),
@@ -1967,9 +2119,18 @@ function stripPort(addr: string): string {
 	return addr;
 }
 
-/** Hide client IPs behind a stable, non-reversible hostname. */
-async function cloak(ip: string, salt: string): Promise<string> {
-	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${salt}:${ip}`));
-	const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+/**
+ * Hide client IPs behind a stable hostname that only the server can compute:
+ * an HMAC of the address under the CLOAK_KEY secret. (A plain hash of the
+ * address can be undone by hashing every IPv4 address and comparing, and
+ * every user sees their own address and cloak, so the key has to be long and random.)
+ */
+async function cloak(ip: string, secret: string | undefined): Promise<string> {
+	if (typeof secret !== "string" || secret.length < MIN_CLOAK_KEY) {
+		throw new Error(`the CLOAK_KEY secret is not set, or is shorter than ${MIN_CLOAK_KEY} characters`);
+	}
+	const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(ip));
+	const hex = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 	return `${hex.slice(0, 8)}.${hex.slice(8, 16)}.edge`;
 }

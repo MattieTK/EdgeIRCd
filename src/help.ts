@@ -202,7 +202,7 @@ export const HELP: Record<string, string[]> = {
 	OPERSERV: [
 		"OperServ manages operators and network-wide actions. /msg OperServ <command> or /OS <command>:",
 		"  OPER ADD <account> <class>      grant oper (netadmin only). The user then runs /OPER <account> <password>",
-		"  OPER DEL <account>              revoke oper",
+		"  OPER DEL <account>              revoke oper (also from connections using it now)",
 		"  OPER LIST                       list oper grants",
 		"  GLOBAL <message>                notice to every connected user",
 		"  STATS                           network statistics",

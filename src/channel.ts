@@ -31,6 +31,7 @@ import {
 	stripFormatting,
 	TOPICLEN,
 } from "./protocol.ts";
+import { CHANNEL_LEFT, KEEPALIVE } from "./gateway.ts";
 import type { IrcSession } from "./session.ts";
 import { type Actor, type MemberInfo, type PeersResult, type Reply, prefixOf } from "./types.ts";
 
@@ -51,6 +52,11 @@ interface Meta {
 	limit: number;
 	// ChanServ registration
 	founder: string;
+	/**
+	 * Which registration of the founder's account name holds the channel (see
+	 * Account). "" on a channel registered before ids existed (see bindLegacy).
+	 */
+	founderId: string;
 	registeredAt: number;
 	desc: string;
 	mlockOn: string;
@@ -69,6 +75,7 @@ const DEFAULT_META: Meta = {
 	key: "",
 	limit: 0,
 	founder: "",
+	founderId: "",
 	registeredAt: 0,
 	desc: "",
 	mlockOn: "",
@@ -91,8 +98,17 @@ interface ModeOptions {
 	asServer?: boolean;
 }
 
+/** Stored as the id of a founder whose account no longer exists: it matches nobody. */
+const NO_ACCOUNT = "-";
+
 /** Batching window for deliveries in a busy channel. */
 const COALESCE_MS = 50;
+/**
+ * The most member WebSockets one channel holds (see fetch). Members past
+ * this are reached through their sessions. Cloudflare's own ceiling is higher;
+ * this leaves room and hasn't been load-tested.
+ */
+const MAX_SOCKETS = 16_000;
 
 const LIST_NUMERICS: Record<ListType, { item: string; end: string; endText: string }> = {
 	b: { item: "367", end: "368", endText: "End of channel ban list" },
@@ -107,6 +123,13 @@ const LIST_NUMERICS: Record<ListType, { item: string; end: string; endText: stri
  * exception / invite lists, and the channel's ChanServ registration. All of
  * it lives in SQLite so the channel survives eviction; registered and +P
  * channels survive being empty.
+ *
+ * Lines reach members two ways. Each member's gateway (src/gateway.ts) opens
+ * a WebSocket here, and writing to those is free and wakes nobody. A member
+ * with no socket (it hasn't connected yet, the channel was reset, or the
+ * channel is full) is reached by calling its session's deliver(), which is
+ * billed per call. Which path a line takes changes nothing else: the roster
+ * in SQLite is what says who's in the channel.
  */
 export class IrcChannel extends DurableObject<Env> {
 	private members = new Map<string, Member>(); // sessionId -> member
@@ -115,6 +138,8 @@ export class IrcChannel extends DurableObject<Env> {
 	private directoryTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Lines waiting for each member's session, sent as one deliver() call per recipient. */
 	private outbox = new Map<string, { lines: string[]; channelMessage: boolean[] }>();
+	/** Members' gateway WebSockets, by session id. Rebuilt from the runtime after hibernation. */
+	private sockets = new Map<string, WebSocket>();
 	private flushTimer: ReturnType<typeof setTimeout> | undefined;
 	private flushQueued = false;
 	private lastFlush = 0;
@@ -130,11 +155,75 @@ export class IrcChannel extends DurableObject<Env> {
 			PRIMARY KEY (type, folded))`);
 		sql.exec(`CREATE TABLE IF NOT EXISTS access (
 			folded TEXT PRIMARY KEY, account TEXT NOT NULL, level INTEGER NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL)`);
+		try {
+			// Which registration of the account name an entry is for. "" on entries from earlier versions.
+			sql.exec("ALTER TABLE access ADD COLUMN account_id TEXT NOT NULL DEFAULT ''");
+		} catch {
+			// already present
+		}
 		for (const row of sql.exec<{ k: string; v: string }>("SELECT k, v FROM meta")) {
 			(this.meta as unknown as Record<string, unknown>)[row.k] = JSON.parse(row.v);
 		}
 		for (const r of sql.exec<{ session_id: string; data: string }>("SELECT * FROM roster")) {
 			this.members.set(r.session_id, JSON.parse(r.data));
+		}
+		for (const ws of ctx.getWebSockets()) {
+			const id = ws.deserializeAttachment() as string | null;
+			if (id && this.members.has(id)) this.sockets.set(id, ws);
+			else ws.close(CHANNEL_LEFT, "Not a member");
+		}
+		// Gateways check on quiet sockets; answer without waking the channel.
+		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(KEEPALIVE, KEEPALIVE));
+	}
+
+	// ── member sockets ────────────────────────────────────────────────────────
+
+	/** A member's gateway opens its WebSocket. */
+	async fetch(request: Request): Promise<Response> {
+		if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+			return new Response("Expected WebSocket", { status: 426 });
+		}
+		const id = request.headers.get("X-Session-Id") ?? "";
+		if (!this.members.has(id)) return new Response("Not a member", { status: 403 });
+		const old = this.sockets.get(id);
+		if ((this.env.CHANNEL_SOCKETS as string) === "off" || (!old && this.sockets.size >= MAX_SOCKETS)) {
+			return new Response("No sockets available", { status: 503 });
+		}
+		const { 0: gateway, 1: ws } = new WebSocketPair();
+		this.ctx.acceptWebSocket(ws);
+		ws.serializeAttachment(id);
+		this.sockets.set(id, ws);
+		old?.close(1000, "Replaced");
+		// From here this member's lines go down the socket. Anything still queued
+		// for its session goes first, followed by a marker; the gateway holds the
+		// socket's lines until the marker comes through, which keeps them in order.
+		this.flush();
+		this.stub(id)
+			.channelSynced(fold(this.meta.name), request.headers.get("X-Sync-Token") ?? "")
+			.catch(() => {});
+		return new Response(null, { status: 101, webSocket: gateway });
+	}
+
+	async webSocketMessage(): Promise<void> {
+		// Gateways only send keepalives, which the auto-response answers.
+	}
+
+	async webSocketClose(ws: WebSocket): Promise<void> {
+		this.dropSocket(ws);
+	}
+
+	async webSocketError(ws: WebSocket): Promise<void> {
+		this.dropSocket(ws);
+	}
+
+	/** The member is still in the channel; it's reached through its session until its gateway reconnects. */
+	private dropSocket(ws: WebSocket) {
+		const id = ws.deserializeAttachment() as string | null;
+		if (id && this.sockets.get(id) === ws) this.sockets.delete(id);
+		try {
+			ws.close(1000, "Closed");
+		} catch {
+			// already closed
 		}
 	}
 
@@ -157,6 +246,7 @@ export class IrcChannel extends DurableObject<Env> {
 	// ── membership ────────────────────────────────────────────────────────────
 
 	async join(me: Actor, name: string, key: string | undefined, override = false): Promise<Reply> {
+		await this.bindLegacy(); // first, so everything after it runs without interruption
 		if (this.members.has(me.sessionId)) return { ok: true, lines: [] };
 		const s = this.server;
 		if (!this.exists) this.reset(name);
@@ -166,7 +256,7 @@ export class IrcChannel extends DurableObject<Env> {
 			this.ctx.storage.sql.exec("SELECT 1 FROM invites WHERE folded = ?", fold(n)).toArray().length > 0;
 
 		// ChanServ AOP and above walk past +i, +k, +l and bans, so founders can always get back in.
-		const trusted = this.accessLevel(me.account) >= Level.op;
+		const trusted = this.accessLevel(me.account, me.accountId) >= Level.op;
 		if (!override && !trusted) {
 			if (this.has("O") && !me.operClass) return fail(fmt(s, "520", n, chan, "Cannot join channel (IRCops only)"));
 			if (this.has("R") && !me.account)
@@ -184,7 +274,9 @@ export class IrcChannel extends DurableObject<Env> {
 		// different session is a leftover from a connection that died uncleanly.
 		for (const m of this.members.values()) if (fold(m.nick) === fold(n)) this.removeMember(m.sessionId);
 
-		const creator = this.members.size === 0 && !this.registered;
+		// Only a join that creates the channel makes an operator. Registered and
+		// permanent (+P) channels exist while empty, so their first joiner gets no rank.
+		const creator = this.members.size === 0 && !this.registered && !this.has("P");
 		const member: Member = { ...stripActor(me), ranks: creator ? "o" : "" };
 		this.putMember(member);
 
@@ -192,7 +284,7 @@ export class IrcChannel extends DurableObject<Env> {
 		this.broadcast([joinLine], me.sessionId);
 		const lines = [joinLine];
 
-		const auto = this.registered ? autoRanks(this.accessLevel(me.account)) : "";
+		const auto = this.registered ? autoRanks(this.accessLevel(me.account, me.accountId)) : "";
 		if (auto) {
 			const res = this.applyModes(null, `+${auto}`, [...auto].map(() => n), { source: this.chanserv, asServer: true }, me.sessionId);
 			lines.push(...res.lines);
@@ -224,35 +316,41 @@ export class IrcChannel extends DurableObject<Env> {
 		return `Cannot change nickname while on ${this.meta.name} (+N)`;
 	}
 
-	/** A member changed nick. Returns the other members so the session can notify each once. */
-	async rename(sessionId: string, newNick: string): Promise<PeersResult> {
+	/**
+	 * A member changed nick. The NICK line goes to the other members' sockets;
+	 * the ones without a socket are returned for the session to notify. Someone
+	 * who shares several channels with this user is told once per channel, and
+	 * their gateway shows only the first, matching them up by `event`.
+	 */
+	async rename(sessionId: string, newNick: string, line: string, event: string): Promise<PeersResult> {
 		this.flush(); // earlier lines from this user must arrive before the session's NICK line
 		const m = this.members.get(sessionId);
 		if (!m) return { peers: [] };
 		m.nick = newNick;
 		this.putMember(m);
-		return { peers: this.peersOf(sessionId) };
+		return { peers: this.tellOnce(line, event, sessionId) };
 	}
 
-	/** A member disconnected. Returns the other members so the session can notify each once. */
-	async quit(sessionId: string): Promise<PeersResult> {
+	/** A member disconnected. The QUIT line is handled like the NICK line in rename(). */
+	async quit(sessionId: string, line: string, event: string): Promise<PeersResult> {
 		this.flush(); // likewise for QUIT
 		if (!this.members.has(sessionId)) return { peers: [] };
-		const peers = this.peersOf(sessionId);
 		this.removeMember(sessionId);
+		const peers = this.tellOnce(line, event);
 		this.afterLeave();
 		return { peers };
 	}
 
 	/** Account, away, oper or host changes. Applies ChanServ auto-modes after IDENTIFY. */
 	async updateMember(sessionId: string, patch: Partial<MemberInfo>): Promise<void> {
+		if ("account" in patch) await this.bindLegacy();
 		const m = this.members.get(sessionId);
 		if (!m) return;
-		const accountChanged = "account" in patch && patch.account !== m.account;
+		const accountChanged = ("account" in patch && patch.account !== m.account) || ("accountId" in patch && patch.accountId !== m.accountId);
 		Object.assign(m, patch);
 		this.putMember(m);
 		if (accountChanged && this.registered && m.account) {
-			const missing = [...autoRanks(this.accessLevel(m.account))].filter((r) => !m.ranks.includes(r)).join("");
+			const missing = [...autoRanks(this.accessLevel(m.account, m.accountId))].filter((r) => !m.ranks.includes(r)).join("");
 			if (missing)
 				this.applyModes(null, `+${missing}`, [...missing].map(() => m.nick), { source: this.chanserv, asServer: true }, null);
 		}
@@ -290,9 +388,10 @@ export class IrcChannel extends DurableObject<Env> {
 		const body = this.has("S") ? stripFormatting(clean(text)) : clean(text);
 		const prefixChar = minLevel ? (RANKS.find((r) => r.level === minLevel)?.prefix ?? "") : "";
 		const line = fmt(prefixOf(sender), command, prefixChar + chan, body);
+		const frame = this.frame([line], true);
 		for (const [id, member] of this.members) {
 			if (id === sender.sessionId || rankLevel(member.ranks) < minLevel) continue;
-			this.send(id, [line], true);
+			this.send(id, [line], true, frame);
 		}
 		return { ok: true, lines: [] };
 	}
@@ -620,8 +719,9 @@ export class IrcChannel extends DurableObject<Env> {
 	async chanservCommand(actor: Actor, command: string, args: string[]): Promise<string[]> {
 		const out: string[] = [];
 		const reply = (text: string) => out.push(fmt(this.chanserv, "NOTICE", actor.nick, text));
+		await this.bindLegacy();
 		const chan = this.meta.name || args[0] || "";
-		const level = this.accessLevel(actor.account);
+		const level = this.accessLevel(actor.account, actor.accountId);
 		const servicesOper = hasPriv(actor.operClass, "services");
 		const member = this.members.get(actor.sessionId);
 		const need = (min: number) => {
@@ -638,11 +738,11 @@ export class IrcChannel extends DurableObject<Env> {
 
 		switch (cmd) {
 			case "REGISTER": {
-				if (!actor.account) return reply("You must be identified to a registered nick (see /msg NickServ HELP)."), out;
+				if (!actor.account || !actor.accountId) return reply("You must be identified to a registered nick (see /msg NickServ HELP)."), out;
 				if (this.registered) return reply(`Channel ${chan} is already registered.`), out;
 				if (!member) return reply(`You must be in ${args[0]} to register it.`), out;
 				if (rankLevel(member.ranks) < Level.op) return reply(`You must be a channel operator in ${chan} to register it.`), out;
-				this.setMeta({ founder: actor.account, registeredAt: Date.now(), desc: clean(args.slice(1).join(" ")).slice(0, 200), mlockOn: "nt", mlockOff: "" });
+				this.setMeta({ founder: actor.account, founderId: actor.accountId, registeredAt: Date.now(), desc: clean(args.slice(1).join(" ")).slice(0, 200), mlockOn: "nt", mlockOff: "" });
 				this.applyModes(null, member.ranks.includes("q") ? "+r" : "+rq", member.ranks.includes("q") ? [] : [actor.nick], { source: this.chanserv, asServer: true }, null);
 				reply(`Channel ${chan} is now registered to ${actor.account}.`);
 				this.snotice("j", `Channel ${chan} registered by ${actor.nick} (${actor.account})`);
@@ -650,10 +750,10 @@ export class IrcChannel extends DurableObject<Env> {
 			}
 			case "DROP": {
 				if (!mustBeRegistered()) return out;
-				if (fold(this.meta.founder) !== fold(actor.account ?? "") && !servicesOper)
+				if (level < Level.owner && !servicesOper)
 					return reply(`Access denied. Only the founder of ${chan} may drop it.`), out;
 				this.ctx.storage.sql.exec("DELETE FROM access");
-				this.setMeta({ founder: "", registeredAt: 0, desc: "", mlockOn: "", mlockOff: "", entrymsg: "" });
+				this.setMeta({ founder: "", founderId: "", registeredAt: 0, desc: "", mlockOn: "", mlockOff: "", entrymsg: "" });
 				if (this.members.size) this.applyModes(null, "-r", [], { source: this.chanserv, asServer: true }, null);
 				else this.afterLeave();
 				reply(`Channel ${chan} has been dropped.`);
@@ -670,6 +770,7 @@ export class IrcChannel extends DurableObject<Env> {
 				reply(`      Mode lock: ${this.mlockString() || "(none)"}`);
 				reply(`        Options: ${this.meta.keeptopic ? "Topic retention" : "None"}`);
 				if (this.meta.entrymsg) reply(`  Entry message: ${this.meta.entrymsg}`);
+				reply(`        Members: ${this.members.size} (${this.sockets.size} reached by direct socket)`);
 				return out;
 			}
 			case "ACCESS":
@@ -699,18 +800,20 @@ export class IrcChannel extends DurableObject<Env> {
 					const newLevel = ACCESS_LEVELS[levelName];
 					if (level <= newLevel && !servicesOper)
 						return reply(`Access denied. You can only add levels below your own (${accessName(level)}).`), out;
-					const exists = await this.env.ACCOUNTS.getByName(fold(account)).exists();
-					if (!exists) return reply(`${account} isn't registered.`), out;
-					const current = this.accessLevel(account);
+					// The entry is for the account that has the name now: it ends if that account is dropped.
+					const info = await this.env.ACCOUNTS.getByName(fold(account)).info();
+					if (!info) return reply(`${account} isn't registered.`), out;
+					if (!this.registered) return reply(`Channel ${chan} isn't registered.`), out; // dropped while looking the account up
+					const current = this.listedLevel(account);
 					if (current >= level && !servicesOper) return reply(`Access denied. ${account} has equal or higher access.`), out;
 					this.ctx.storage.sql.exec(
-						"INSERT OR REPLACE INTO access (folded, account, level, added_by, added_at) VALUES (?, ?, ?, ?, ?)",
-						fold(account), account, newLevel, actor.account ?? actor.nick, Date.now(),
+						"INSERT OR REPLACE INTO access (folded, account, level, added_by, added_at, account_id) VALUES (?, ?, ?, ?, ?, ?)",
+						fold(account), account, newLevel, actor.account ?? actor.nick, Date.now(), info.instance,
 					);
 					reply(`${account} added to the ${chan} access list at level ${levelName}.`);
 					// Apply immediately to anyone online and identified to that account.
 					for (const m of this.members.values()) {
-						if (m.account && fold(m.account) === fold(account)) {
+						if (m.account && fold(m.account) === fold(account) && m.accountId === info.instance) {
 							const missing = [...autoRanks(newLevel)].filter((r) => !m.ranks.includes(r)).join("");
 							if (missing) this.applyModes(null, `+${missing}`, [...missing].map(() => m.nick), { source: this.chanserv, asServer: true }, null);
 						}
@@ -719,8 +822,8 @@ export class IrcChannel extends DurableObject<Env> {
 				}
 				if (sub === "DEL") {
 					if (!account) return reply(`Syntax: ACCESS ${chan} DEL <account>`), out;
-					const current = this.accessLevel(account);
-					const isSelf = fold(account) === fold(actor.account ?? "");
+					const current = this.listedLevel(account);
+					const isSelf = level > Level.none && fold(account) === fold(actor.account ?? "");
 					if (!isSelf && current >= level && !servicesOper) return reply("Access denied."), out;
 					const res = this.ctx.storage.sql.exec("DELETE FROM access WHERE folded = ?", fold(account));
 					reply(res.rowsWritten ? `${account} removed from the ${chan} access list.` : `${account} is not on the ${chan} access list.`);
@@ -750,7 +853,7 @@ export class IrcChannel extends DurableObject<Env> {
 				if (!need(required)) return out;
 				const target = this.findByNick(targetNick);
 				if (!target) return reply(`${targetNick} is not on ${chan}.`), out;
-				if (remove && !isSelf && this.accessLevel(target.account) > level && !servicesOper)
+				if (remove && !isSelf && this.accessLevel(target.account, target.accountId) > level && !servicesOper)
 					return reply(`Access denied. ${target.nick} has higher access than you.`), out;
 				this.applyModes(null, `${remove ? "-" : "+"}${mode}`, [target.nick], { source: this.chanserv, asServer: true }, null);
 				return out;
@@ -759,7 +862,7 @@ export class IrcChannel extends DurableObject<Env> {
 				if (!mustBeRegistered() || !need(Level.op)) return out;
 				const target = args[1] && this.findByNick(args[1]);
 				if (!target) return reply(`${args[1] ?? "?"} is not on ${chan}.`), out;
-				if (this.accessLevel(target.account) >= level && !servicesOper) return reply("Access denied."), out;
+				if (this.accessLevel(target.account, target.accountId) >= level && !servicesOper) return reply("Access denied."), out;
 				out.push(...(await this.kick(actor, chan, target.nick, `${args.slice(2).join(" ") || "Requested"} (${actor.nick})`, { source: this.chanserv, asServer: true })).lines);
 				return out;
 			}
@@ -799,20 +902,22 @@ export class IrcChannel extends DurableObject<Env> {
 			case "STATUS": {
 				if (!mustBeRegistered() || !need(Level.op)) return out;
 				const t = args[1] ? this.findByNick(args[1]) : undefined;
-				reply(t ? `${t.nick} (${t.account ?? "not identified"}) has ${accessName(this.accessLevel(t.account))} access on ${chan}.` : `${args[1] ?? "?"} is not on ${chan}.`);
+				reply(t ? `${t.nick} (${t.account ?? "not identified"}) has ${accessName(this.accessLevel(t.account, t.accountId))} access on ${chan}.` : `${args[1] ?? "?"} is not on ${chan}.`);
 				return out;
 			}
 			case "SET": {
 				if (!mustBeRegistered()) return out;
-				if (fold(this.meta.founder) !== fold(actor.account ?? "") && !servicesOper)
+				if (level < Level.owner && !servicesOper)
 					return reply(`Access denied. Only the founder of ${chan} may change its settings.`), out;
 				const option = (args[1] ?? "").toUpperCase();
 				const value = args.slice(2).join(" ");
 				switch (option) {
 					case "FOUNDER": {
-						if (!value || !(await this.env.ACCOUNTS.getByName(fold(value)).exists())) return reply(`${value || "?"} isn't registered.`), out;
-						this.setMeta({ founder: value });
-						return reply(`Founder of ${chan} changed to ${value}.`), out;
+						const info = value ? await this.env.ACCOUNTS.getByName(fold(value)).info() : null;
+						if (!info) return reply(`${value || "?"} isn't registered.`), out;
+						if (!this.registered) return reply(`Channel ${chan} isn't registered.`), out; // dropped while looking the account up
+						this.setMeta({ founder: info.name, founderId: info.instance });
+						return reply(`Founder of ${chan} changed to ${info.name}.`), out;
 					}
 					case "DESC":
 						this.setMeta({ desc: clean(value).slice(0, 200) });
@@ -861,26 +966,56 @@ export class IrcChannel extends DurableObject<Env> {
 
 	// ── internals ─────────────────────────────────────────────────────────────
 
-	/**
-	 * Fan a message out to every member's session DO. Calls on the same stub are
-	 * delivered in order, so per-recipient ordering is preserved without awaiting.
-	 * Sessions that report they are gone are pruned (self-healing after crashes).
-	 */
+	/** Send lines to every member (see send). */
 	private broadcast(lines: string[], exceptSessionId?: string) {
-		for (const id of this.members.keys()) if (id !== exceptSessionId) this.send(id, lines);
+		const frame = this.frame(lines, false);
+		for (const id of this.members.keys()) if (id !== exceptSessionId) this.send(id, lines, false, frame);
 	}
 
 	private toRank(minLevel: number, line: string, exceptSessionId?: string) {
-		for (const [id, m] of this.members) if (id !== exceptSessionId && rankLevel(m.ranks) >= minLevel) this.send(id, [line]);
+		const frame = this.frame([line], false);
+		for (const [id, m] of this.members) if (id !== exceptSessionId && rankLevel(m.ranks) >= minLevel) this.send(id, [line], false, frame);
+	}
+
+	/** What goes down a member's socket; built once for all the members a line goes to. */
+	private frame(lines: string[], channelMessage: boolean, event?: string): string | undefined {
+		if (!this.sockets.size) return undefined;
+		return JSON.stringify({ l: lines, m: channelMessage ? 1 : undefined, e: event });
+	}
+
+	/** Write to a member's socket. False if it has none (or it just failed). */
+	private toSocket(id: string, frame: string | undefined): boolean {
+		const ws = this.sockets.get(id);
+		if (!ws || !frame) return false;
+		try {
+			ws.send(frame);
+			return true;
+		} catch {
+			this.sockets.delete(id);
+			return false;
+		}
 	}
 
 	/**
-	 * Queue lines for a member. Each deliver() is a billed request, so lines for
-	 * the same recipient are batched: everything from the current turn goes at
-	 * once, and when the channel is busy (a flush within the last
-	 * COALESCE_MS), the next flush waits out the rest of that window.
+	 * Send a line that a user may receive through several channels (QUIT, NICK)
+	 * to the members with sockets, tagged so their gateways show it once.
+	 * Returns the members without one.
 	 */
-	private send(id: string, lines: string[], channelMessage = false) {
+	private tellOnce(line: string, event: string, exceptSessionId?: string): string[] {
+		const frame = this.frame([line], false, event);
+		return [...this.members.keys()].filter((id) => id !== exceptSessionId && !this.toSocket(id, frame));
+	}
+
+	/**
+	 * Send lines to a member: down its socket if it has one, which is free.
+	 * Otherwise they're queued for its session. Each deliver() is a billed
+	 * request, so lines for the same recipient are batched: everything from the
+	 * current turn goes at once, and when the channel is busy (a flush within
+	 * the last COALESCE_MS), the next flush waits out the rest of that window.
+	 * Sessions that report they are gone are pruned (self-healing after crashes).
+	 */
+	private send(id: string, lines: string[], channelMessage = false, frame = this.frame(lines, channelMessage)) {
+		if (this.toSocket(id, frame)) return;
 		let box = this.outbox.get(id);
 		if (!box) this.outbox.set(id, (box = { lines: [], channelMessage: [] }));
 		for (const l of lines) {
@@ -931,11 +1066,67 @@ export class IrcChannel extends DurableObject<Env> {
 		return except ? [line] : [];
 	}
 
-	private accessLevel(account: string | undefined): number {
-		if (!account || !this.registered) return Level.none;
+	/**
+	 * The ChanServ level of a logged-in user. Access belongs to one registration
+	 * of an account name (`accountId`), so if an account is dropped and someone
+	 * else registers the name, they don't get what the old account had.
+	 */
+	private accessLevel(account: string | undefined, accountId: string | undefined): number {
+		if (!account || !accountId || !this.registered) return Level.none;
+		if (fold(account) === fold(this.meta.founder)) return accountId === this.meta.founderId ? Level.owner : Level.none;
+		const row = this.ctx.storage.sql
+			.exec<{ level: number }>("SELECT level FROM access WHERE folded = ? AND account_id = ?", fold(account), accountId)
+			.toArray()[0];
+		return row?.level ?? Level.none;
+	}
+
+	/** The level an account name is listed at, whoever holds the name now. Only for deciding who may edit the list. */
+	private listedLevel(account: string): number {
+		if (!this.registered) return Level.none;
 		if (fold(account) === fold(this.meta.founder)) return Level.owner;
 		const row = this.ctx.storage.sql.exec<{ level: number }>("SELECT level FROM access WHERE folded = ?", fold(account)).toArray()[0];
 		return row?.level ?? Level.none;
+	}
+
+	/**
+	 * A channel registered before accounts had registration ids stored only
+	 * names. The first time it's used, its founder and access entries are tied
+	 * to the accounts that hold those names now, unless that account was
+	 * registered after the entry was made: then the entry was for an earlier,
+	 * dropped registration of the name. Such an entry (or one whose account is
+	 * gone) is removed, and such a founder matches nobody until a services
+	 * admin uses SET FOUNDER. That also catches a founder who was set with SET
+	 * FOUNDER to an account newer than the channel, which can't be told apart.
+	 */
+	private async bindLegacy(): Promise<void> {
+		if (!this.registered || this.meta.founderId) return;
+		const sql = this.ctx.storage.sql;
+		const rows = sql
+			.exec<{ folded: string; account: string; added_at: number }>("SELECT folded, account, added_at FROM access WHERE account_id = ''")
+			.toArray();
+		const accounts = [this.meta.founder, ...rows.map((r) => r.account)];
+		let infos: ({ instance: string; registeredAt: number } | null)[];
+		try {
+			infos = await Promise.all(accounts.map((a) => this.env.ACCOUNTS.getByName(fold(a)).info()));
+		} catch {
+			return; // tried again on the next use; until then nobody has access
+		}
+		if (!this.registered || this.meta.founderId) return; // done, or dropped, while the accounts were being looked up
+		rows.forEach((r, i) => {
+			const info = infos[i + 1];
+			if (info && info.registeredAt <= r.added_at) sql.exec("UPDATE access SET account_id = ? WHERE folded = ? AND account_id = ''", info.instance, r.folded);
+			else sql.exec("DELETE FROM access WHERE folded = ? AND account_id = ''", r.folded);
+		});
+		const founder = infos[0];
+		const kept = !!founder && founder.registeredAt <= this.meta.registeredAt;
+		this.setMeta({ founderId: kept ? founder.instance : NO_ACCOUNT });
+		if (!kept) {
+			this.snotice(
+				"j",
+				`Channel ${this.meta.name} has no usable founder: the account ${this.meta.founder} ${founder ? "was registered after the channel" : "no longer exists"}. ` +
+					`A services admin can /msg ChanServ SET ${this.meta.name} FOUNDER <account>, or DROP it.`,
+			);
+		}
 	}
 
 	private listEntries(type: ListType): ListEntry[] {
@@ -989,10 +1180,6 @@ export class IrcChannel extends DurableObject<Env> {
 		return stub;
 	}
 
-	private peersOf(sessionId: string) {
-		return [...this.members.keys()].filter((id) => id !== sessionId);
-	}
-
 	private findByNick(nick: string) {
 		const f = fold(nick);
 		for (const m of this.members.values()) if (fold(m.nick) === f) return m;
@@ -1005,6 +1192,12 @@ export class IrcChannel extends DurableObject<Env> {
 	}
 
 	private removeMember(sessionId: string) {
+		const ws = this.sockets.get(sessionId);
+		if (ws) {
+			this.sockets.delete(sessionId);
+			// Lines already written (this member's own KICK, say) arrive before the close.
+			ws.close(CHANNEL_LEFT, "Left");
+		}
 		this.members.delete(sessionId);
 		this.sessionStubs.delete(sessionId);
 		this.ctx.storage.sql.exec("DELETE FROM roster WHERE session_id = ?", sessionId);
