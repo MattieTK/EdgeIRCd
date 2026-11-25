@@ -35,9 +35,9 @@ export default defineConfig({
 		// It also opens a WebSocket to each channel its user joins, and every open counts
 		// as a subrequest; the default allowance would run out on a very long connection.
 		limits: { cpuMs: 300_000, subrequests: 1_000_000 },
-		// Web client and IRC-over-WebSocket. Raw TCP is on irc.tk.gg via Spectrum (see README),
-		// which can't share a hostname with a Worker custom domain.
-		domains: ["webirc.tk.gg"],
+		// Web client and IRC-over-WebSocket, on both names. Raw TCP is on irc.tk.gg via Spectrum
+		// (see README), which can't share a hostname with a Worker custom domain.
+		domains: ["edgeirc.tk.gg", "webirc.tk.gg"],
 		// Raw TCP: `cf dev` opens a local listener on this port; in production
 		// a Spectrum app (traffic_type "worker") forwards TCP to this Worker.
 		// Both ports accept plaintext and TLS: the Worker detects a TLS ClientHello and

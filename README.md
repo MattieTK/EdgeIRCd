@@ -8,7 +8,8 @@ using the new **inbound TCP** support for Workers (public beta, Nov 2026).
 > [inbound TCP changelog](https://developers.cloudflare.com/changelog/post/2026-11-19-inbound-tcp/)
 
 **Live:** connect any IRC client to `irc.tk.gg` port 6667, with TLS or without (the same port takes
-both), or open the web client at https://webirc.tk.gg (IRCv3 WebSocket at `wss://webirc.tk.gg/ws`).
+both), or open the web client at https://edgeirc.tk.gg (IRCv3 WebSocket at `wss://edgeirc.tk.gg/ws`).
+https://webirc.tk.gg serves the same thing.
 
 No single process holds the whole network. Each connection is a Durable Object, and so is each channel.
 Both kinds are created on demand near the people using them.
@@ -156,8 +157,9 @@ gitignored file contains:
   everyone a new cloak, so bans set on cloaked hosts stop matching.
 - for TLS, `CLOUDFLARE_DNS_TOKEN=<token>` (see [TLS](#tls))
 
-The web client and WebSocket endpoint are served on the Worker's custom domain (`domains` in
-`cloudflare.config.ts`, `webirc.tk.gg` here). Raw TCP needs a **Spectrum app with a Worker origin**
+The web client and WebSocket endpoint are served on the Worker's custom domains (`domains` in
+`cloudflare.config.ts`, `edgeirc.tk.gg` and `webirc.tk.gg` here). The client's `*about` window
+(`src/about.txt`) explains the design to visitors and links to the source, so change the link in a fork. Raw TCP needs a **Spectrum app with a Worker origin**
 on a zone you own:
 
 ```sh
@@ -183,7 +185,7 @@ Spectrum constraints, per the docs:
   field. EdgeIRCd terminates TLS itself instead (see below).
 - A Spectrum app can't share its hostname with a Worker custom domain or any other proxied record. Without
   Spectrum Enterprise, apps can only be `direct` or `worker`, so they can't serve HTTPS either. That's
-  why TCP and the web client use different hostnames (`irc.tk.gg` and `webirc.tk.gg`).
+  why TCP and the web client use different hostnames (`irc.tk.gg` and `edgeirc.tk.gg`).
 
 To configure the server, edit `SERVER_NAME`, `NETWORK_NAME`, `MOTD`, `RULES` and `ADMIN_INFO` in
 `cloudflare.config.ts`. Set the `OPERS` secret in production, for example `admin:<long random password>:netadmin`.

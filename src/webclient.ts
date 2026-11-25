@@ -1,3 +1,12 @@
+import aboutText from "./about.txt?raw";
+
+/** The "*about" window: how the network works and where the code is (src/about.txt). */
+function about(network: string, server: string): string {
+	const text = aboutText.replaceAll("{network}", network).replaceAll("{server}", server);
+	// Embedded in a <script> as a string literal, so no "<" may appear in it as written.
+	return JSON.stringify(text).replaceAll("<", "\\u003c");
+}
+
 /** A deliberately small browser IRC client that speaks IRCv3-over-WebSocket to /ws. */
 export function webClientHtml(network: string, server: string): string {
 	return `<!doctype html>
@@ -22,10 +31,12 @@ export function webClientHtml(network: string, server: string): string {
   nav button.unread::after { content:" •"; color:var(--accent); }
   #log { overflow:auto; padding:10px 16px; white-space:pre-wrap; word-break:break-word; }
   .t { color:var(--muted); } .n { color:var(--accent); } .sys { color:var(--muted); }
+  .about { white-space:pre; overflow-x:auto; line-height:1.3; padding-bottom:8px; }
+  .about a { color:var(--accent); }
   form { display:flex; gap:8px; padding:10px 16px; border-top:1px solid var(--line); }
   input { flex:1; min-width:0; font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:inherit; }
   button.go { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
-  @media (max-width: 640px) { main { grid-template-columns: 1fr; } nav { display:flex; overflow-x:auto; border-right:0; border-bottom:1px solid var(--line); padding:0; } nav button { width:auto; white-space:nowrap; } }
+  @media (max-width: 640px) { main { grid-template-columns: 1fr; } nav { display:flex; overflow-x:auto; border-right:0; border-bottom:1px solid var(--line); padding:0; } nav button { width:auto; white-space:nowrap; } .about { font-size:11.5px; } }
 </style>
 </head>
 <body>
@@ -98,6 +109,7 @@ function onLine(line) {
   }
 }
 function connect(nick) {
+  show("*status");
   ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws", ["text.ircv3.net"]);
   $("status").textContent = "connecting…";
   ws.onopen = () => { ws.send("NICK " + nick); ws.send("USER " + nick + " 0 * :web user"); $("in").placeholder = "Message, or /join #lobby, /help, /ns, /cs, /msg, /me, /quit"; };
@@ -106,8 +118,9 @@ function connect(nick) {
 }
 $("f").onsubmit = (e) => {
   e.preventDefault(); const v = $("in").value.trim(); $("in").value = ""; if (!v) return;
+  if (v.toLowerCase() === "/about") return show("*about");
   if (!ws) return connect(v.replace(/\\s+/g, "_"));
-  if (v[0] !== "/") { if (cur === "*status") return add("*status", "Join a channel first: /join #lobby"); ws.send("PRIVMSG " + cur + " :" + v); add(cur, "&lt;" + '<span class="n">' + esc(me) + "</span>&gt; " + esc(v)); return; }
+  if (v[0] !== "/") { if (cur[0] === "*") { show("*status"); return add("*status", "Join a channel first: /join #lobby"); } ws.send("PRIVMSG " + cur + " :" + v); add(cur, "&lt;" + '<span class="n">' + esc(me) + "</span>&gt; " + esc(v)); return; }
   const [c, ...r] = v.slice(1).split(" "); const cmd = c.toLowerCase();
   if (cmd === "msg") { ws.send("PRIVMSG " + r[0] + " :" + r.slice(1).join(" ")); add(r[0], "&lt;" + esc(me) + "&gt; " + esc(r.slice(1).join(" "))); }
   else if (cmd === "me") { ws.send("PRIVMSG " + cur + " :\\x01ACTION " + r.join(" ") + "\\x01"); add(cur, "* " + esc(me) + " " + esc(r.join(" "))); }
@@ -121,7 +134,10 @@ $("f").onsubmit = (e) => {
   }
 };
 show("*status");
-add("*status", "Pick a nickname to connect. Every channel here is its own Durable Object.");
+add("*status", "Pick a nickname to connect. Every channel here is its own Durable Object. /about explains how.");
+// The about text is fixed-width ASCII; links in it become clickable.
+bufs.set("*about", ['<div class="about">' + esc(${about(network, server)}).replace(/https:\\/\\/[^\\s]+/g, (u) => '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>') + '</div>']);
+show("*about");
 </script>
 </body>
 </html>`;

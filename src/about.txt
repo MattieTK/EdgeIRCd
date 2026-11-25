@@ -1,0 +1,90 @@
+ ___    _          ___ ___  ___    _
+| __|__| |__ _ ___|_ _| _ \/ __|__| |
+| _|/ _` / _` / -_)| ||   / (__/ _` |
+|___\__,_\__, \___|___|_|_\\___\__,_|
+         |___/
+  IRC on Cloudflare Workers. No netsplits.
+
+==============================================
+ 1. HOW THIS PAGE TALKS IRC
+==============================================
+
+Most web IRC goes through a gateway: a program
+between your browser and the IRC server that
+translates for you.
+
+There is no gateway here. This page opens a
+WebSocket to /ws and speaks plain IRC over it.
+IRC clients connect to {server} port 6667
+and reach the same code. Web or TCP, you are
+the same kind of user in the same channels.
+
+  browser --wss /ws---+
+                      +--> [ Worker ]
+  irssi ---tcp 6667---+        |
+                               v
+                       [ your session ]
+                               |
+                               v
+                         [ #channel ]
+
+The Worker holds your socket. Your session is
+a Durable Object: a small program with its own
+storage, made for your connection and asleep
+between events. Every channel is one too, and
+it keeps the members, topic and modes.
+
+==============================================
+ 2. WHY THERE ARE NO NETSPLITS
+==============================================
+
+A classic IRC network is a tree of servers.
+Each keeps its own copy of every channel and
+passes changes along its links.
+
+  alice                              bob
+    |                                 |
+ [ leaf ]---[ hub ]--x--[ hub ]---[ leaf ]
+                     ^
+                 link drops
+
+ * bob has quit (*.net *.split)
+
+When a link drops, the network falls into two
+halves. Each half sees the other half quit,
+and the two copies of a channel drift apart.
+When the link returns the copies are merged,
+which is where nick collisions and channel
+takeovers come from.
+
+{network} has no links between servers,
+because there is only one copy of anything:
+
+  alice ---+
+  bob -----+--> [ #channel ]   one object,
+  carol ---+                   one copy
+
+A channel is one object in one place. Everyone
+in it talks to that object, wherever they
+connect from. With one copy, nothing can drift
+apart and nothing needs merging. Nicks work
+the same way: each has one owner record, so
+two people can't hold the same name.
+
+Things can still break, but they break small:
+one channel may stall for a moment while the
+rest of the network carries on.
+
+==============================================
+ 3. THE CODE
+==============================================
+
+The server is EdgeIRCd, MIT licensed. Source
+and a longer write-up of the design:
+
+  https://github.com/MattieTK/EdgeIRCd
+
+----------------------------------------------
+Pick a nickname in the box below to connect,
+then try /join #lobby. Type /about to read
+this again.
