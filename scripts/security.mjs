@@ -9,14 +9,16 @@
 // The last check waits out the 60-second registration deadline.
 //
 // Usage: node scripts/security.mjs [host] [tcpPort] [httpOrigin] [mailDir]
-// Needs an oper block "admin:<OPER_PASS>:netadmin" (see .dev.vars.example).
+// Needs an oper block "admin:<password>:netadmin". The password comes from OPER_PASS,
+// or for a local server from OPERS in .env (see scripts/oper.mjs).
 import net from "node:net";
+import { operPass } from "./oper.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
 const [host = "127.0.0.1", port = "6667", origin = "http://127.0.0.1:5173", mailDir = ".cloudflare/tmp/email"] = process.argv.slice(2);
-const OPER_PASS = process.env.OPER_PASS ?? "change-me-please";
+const OPER_PASS = operPass(host);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sfx = Math.random().toString(36).slice(2, 6);
 // A different documentation-range address block on every run, so limits counted per address start clean.

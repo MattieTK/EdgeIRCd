@@ -122,8 +122,7 @@ Both kinds are created on demand near the people using them.
 ```sh
 npm install
 npm run dev               # Vite + workerd: HTTP on :5173, raw IRC/TCP on :6667
-cp .dev.vars.example .dev.vars   # local secrets: oper login, cloak key
-cp .env.example .env             # this deployment's settings (the email tests need EMAIL_FROM set)
+cp .env.example .env      # settings and secrets: hostnames, oper login, cloak key
 npm run smoke             # end-to-end test: 2 TCP clients + 1 WebSocket client
 npm run test:features     # ranks, bans, services, SASL, opers, G-lines, WATCH, ...
 npm run test:email        # NickServ email: CONFIRM, SET EMAIL, RESETPASS
@@ -147,11 +146,11 @@ The smoke test takes arguments for another host: `node scripts/smoke.mjs <host> 
 
 ```sh
 cp .env.example .env    # then edit it
-npx cf deploy
+npm run deploy          # cf deploy, with the secrets from .env
 ```
 
-`cloudflare.config.ts` holds nothing specific to one deployment. It reads `.env`, which git
-ignores, for everything that is yours:
+`cloudflare.config.ts` holds nothing specific to one deployment. Everything that is yours goes in
+one file, `.env`, which git ignores. The config reads these settings from it:
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -163,10 +162,9 @@ ignores, for everything that is yours:
 | `EMAIL_FROM` | The address NickServ sends from; empty turns email off | empty |
 | `MOTD`, `ADMIN_INFO`, `RULES` | Text for `MOTD`, `ADMIN` and `RULES`, several lines each | generic text that names the network |
 
-`.env.example` documents each one. Secrets are kept apart from these settings.
-
-The first deploy needs the secrets: `npx cf deploy --secrets-file .env.production`, where the
-gitignored file contains:
+The same file holds the secrets. `cf dev` reads them from it, and `npm run deploy`
+(`scripts/deploy.mjs`) uploads them and nothing else from the file. Don't pass `.env` to
+`cf deploy --secrets-file` yourself: that uploads every line of it as a secret. The secrets are:
 
 - `OPERS=admin:<long random password>:netadmin`
 - `CLOAK_KEY=<output of openssl rand -hex 32>`: the key for host cloaks. The server refuses
@@ -220,14 +218,14 @@ The certificate comes from Let's Encrypt and is kept by the `Certificates` Durab
 ACME with DNS-01 challenges through the Cloudflare API:
 
 1. Create an API token with **Zone: Read** and **DNS: Edit** on the zone that holds `SERVER_NAME`,
-   and put it in `.env.production` as `CLOUDFLARE_DNS_TOKEN`. If the zone has CAA records, they must
+   and put it in `.env` as `CLOUDFLARE_DNS_TOKEN`. If the zone has CAA records, they must
    allow `letsencrypt.org`.
 2. Deploy, then issue the first certificate as an oper with `/msg OperServ CERT RENEW` (or wait for
    the cron trigger). `CERT STATUS` shows its expiry and the recent ACME log.
 3. The cron trigger (`17 */6 * * *`) renews the certificate once two thirds of its lifetime has passed.
 
-Locally, set `ACME_DIRECTORY` in `.dev.vars` to the Let's Encrypt staging directory, so tests don't
-use up production rate limits. Rebuilding the WebAssembly needs Rust with the `wasm32-unknown-unknown`
+`cf dev` uses the Let's Encrypt staging directory, so local testing doesn't use up production
+rate limits. `ACME_DIRECTORY` in `.env` overrides the directory for both. Rebuilding the WebAssembly needs Rust with the `wasm32-unknown-unknown`
 target and `llvm-tools`, plus `wasm-bindgen-cli`. The built output is committed, so deploys don't need Rust.
 
 ### Email (NickServ)
@@ -308,7 +306,7 @@ USERMODES, CHANMODES, RANKS, EXTBANS, SNOMASKS, OPERCMDS, OPERCLASSES, NICKSERV,
 - Opers have a class, lowest to highest: `locop`, `globop`, `admin`, `services-admin`, `netadmin`. `/HELP OPERCLASSES` shows each class's privileges.
 - There are two ways to become an oper:
   1. **Oper blocks** in the `OPERS` secret, for example `admin:<password>:netadmin[:user@host-mask]`.
-     Locally this goes in `.dev.vars`; copy it from `.dev.vars.example`.
+     It goes in `.env`; `.env.example` has one for local testing.
   2. **Registered sysops**: a netadmin runs `/OS OPER ADD <account> <class>`. That user can then
      `/OPER <account> <their NickServ password>`. `/OS OPER DEL <account>` removes the grant and takes
      operator status from every connection that is using it. Changing a grant's class does the same.
@@ -342,7 +340,7 @@ TLS-only mode `+z`, and server linking. A network built from Durable Objects has
 
 ```
 cloudflare.config.ts   cf project config: connect triggers on :6667/:6697, 7 Durable Object classes, cron, email
-.env.example           template for .env: this deployment's hostnames, network name and account
+.env.example           template for .env: this deployment's hostnames, network name, account and secrets
 src/index.ts           Worker: TCP connect() + WebSocket /ws + web client
 src/gateway.ts         Worker side of each connection: socket, keepalive, flood control, WebSockets to the session and channels
 src/session.ts         IrcSession DO: per-connection protocol handling (hibernates between events)

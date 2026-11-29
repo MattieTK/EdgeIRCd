@@ -6,8 +6,8 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 // Nothing in this file belongs to one deployment. Hostnames, the network's name, the account
 // and anything else of your own go in `.env` next to it, which git ignores: copy `.env.example`
 // and edit it. With no `.env`, the defaults below give a working local server.
-// Secrets don't go there. They live in `.dev.vars` locally and are uploaded on deploy with
-// `--secrets-file` (see README).
+// The same file holds the secrets (OPERS, CLOAK_KEY, CLOUDFLARE_DNS_TOKEN). `cf dev` reads them
+// from it, and `npm run deploy` (scripts/deploy.mjs) uploads those three and nothing else in it.
 const settings = readSettings();
 
 function readSettings(): Record<string, string | undefined> {
@@ -60,7 +60,9 @@ const self = defineWorker({
 	},
 });
 
-export default defineConfig({
+const LETS_ENCRYPT_STAGING = "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+export default defineConfig(({ mode }) => ({
 	// Unset means the account your `cf` login uses.
 	accountId: setting("CLOUDFLARE_ACCOUNT_ID", "") || undefined,
 	worker: {
@@ -92,7 +94,7 @@ export default defineConfig({
 			ACCOUNTS: bindings.durableObject({ worker: self, exportName: "Account" as const }),
 			NETWORK: bindings.durableObject({ worker: self, exportName: "NetworkState" as const }),
 			CERTS: bindings.durableObject({ worker: self, exportName: "Certificates" as const }),
-			// IRC operator logins ("oper blocks"). Set with `cf` secrets or .dev.vars:
+			// IRC operator logins ("oper blocks"), a secret in `.env`:
 			//   OPERS="admin:<password>:netadmin"   or JSON [{"name","password","class","mask"}]
 			OPERS: bindings.secret(),
 			// Key for host cloaks: users see a hash of each other's address made with this key
@@ -108,9 +110,9 @@ export default defineConfig({
 			// TLS certificate for SERVER_NAME from Let's Encrypt, via DNS-01 challenges.
 			// The token needs Zone:Read and DNS:Edit on the zone that holds SERVER_NAME.
 			CLOUDFLARE_DNS_TOKEN: bindings.secret(),
-			// "" means Let's Encrypt production. For testing, use
-			// https://acme-staging-v02.api.letsencrypt.org/directory (set it in .dev.vars).
-			ACME_DIRECTORY: bindings.text(optional("ACME_DIRECTORY", "")),
+			// "" means Let's Encrypt production. `cf dev` uses the staging directory, so local
+			// testing doesn't use up production rate limits.
+			ACME_DIRECTORY: bindings.text(optional("ACME_DIRECTORY", mode === "development" ? LETS_ENCRYPT_STAGING : "")),
 			// "off" sends all channel traffic through members' sessions (one billed call per
 			// member per message) instead of the gateways' WebSockets to channels.
 			CHANNEL_SOCKETS: bindings.text(setting("CHANNEL_SOCKETS", "on")),
@@ -144,4 +146,4 @@ export default defineConfig({
 			),
 		},
 	},
-});
+}));

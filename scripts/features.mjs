@@ -1,11 +1,13 @@
 // End-to-end test of the server features: HELP, ranks, bans, NickServ,
 // ChanServ, SASL, opers, X-lines, SA* commands, WATCH, KNOCK, STATUSMSG, SILENCE.
 // Usage: node scripts/features.mjs [host] [tcpPort]
-// Needs an oper block "admin:<OPER_PASS>:netadmin" (see .dev.vars.example).
+// Needs an oper block "admin:<password>:netadmin". The password comes from OPER_PASS,
+// or for a local server from OPERS in .env (see scripts/oper.mjs).
 import net from "node:net";
+import { operPass } from "./oper.mjs";
 
 const [host = "127.0.0.1", port = "6667"] = process.argv.slice(2);
-const OPER_PASS = process.env.OPER_PASS ?? "change-me-please";
+const OPER_PASS = operPass(host);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sfx = Math.random().toString(36).slice(2, 6);
 
