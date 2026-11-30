@@ -78,14 +78,14 @@ export class NickRegistry extends DurableObject<Env> {
 	}
 
 	/** The user is now visibly online under this nick: notify WATCH/MONITOR subscribers. */
-	async announce(nick: string, sessionId: string, user: string, host: string): Promise<void> {
+	async announce(nick: string, sessionId: string, user: string, host: string, notify = true): Promise<void> {
 		const folded = fold(nick);
 		const now = Math.floor(Date.now() / 1000);
 		this.ctx.storage.sql.exec(
 			"UPDATE nicks SET nick = ?, user = ?, host = ?, signon_at = ? WHERE folded = ? AND session_id = ?",
 			nick, user, host, now, folded, sessionId,
 		);
-		this.notifyWatchers(folded, true, { nick, user, host, signonAt: now });
+		if (notify) await this.notifyWatchers(folded, true, { nick, user, host, signonAt: now });
 	}
 
 	async release(nick: string, sessionId: string, whowas?: Omit<WhowasEntry, "at" | "nick">): Promise<void> {
@@ -103,7 +103,7 @@ export class NickRegistry extends DurableObject<Env> {
 				"DELETE FROM whowas WHERE folded = ? AND rowid NOT IN (SELECT rowid FROM whowas WHERE folded = ? ORDER BY at DESC LIMIT 10)",
 				folded, folded,
 			);
-			this.notifyWatchers(folded, false, { nick: row.nick, user: whowas.user, host: whowas.host, signonAt: Math.floor(Date.now() / 1000) });
+			await this.notifyWatchers(folded, false, { nick: row.nick, user: whowas.user, host: whowas.host, signonAt: Math.floor(Date.now() / 1000) });
 		}
 	}
 
@@ -130,18 +130,32 @@ export class NickRegistry extends DurableObject<Env> {
 		return this.presence(nick);
 	}
 
-	private notifyWatchers(folded: string, online: boolean, p: Presence) {
+	/**
+	 * Show a line about a nick (it went away, logged in, changed host or real name) to the
+	 * sessions that MONITOR it. Their gateways drop it unless the client negotiated
+	 * extended-monitor, and show it once if it also arrives through a shared channel.
+	 */
+	async tellMonitors(nick: string, line: string, event: string): Promise<void> {
+		const rows = this.ctx.storage.sql
+			.exec<{ session_id: string }>("SELECT session_id FROM watchers WHERE folded = ? AND kind = 'monitor'", fold(nick))
+			.toArray();
+		await Promise.allSettled(rows.map((r) => this.session(r.session_id).deliver([line], false, event)));
+	}
+
+	/** Tell the sessions watching a nick that it came or went. Waits until they have all been told. */
+	private async notifyWatchers(folded: string, online: boolean, p: Presence) {
 		const rows = this.ctx.storage.sql
 			.exec<{ session_id: string; kind: WatchKind }>("SELECT session_id, kind FROM watchers WHERE folded = ?", folded)
 			.toArray();
-		for (const r of rows) {
-			this.session(r.session_id)
-				.watchEvent(r.kind, online, p)
-				.then((alive) => {
-					if (!alive) this.ctx.storage.sql.exec("DELETE FROM watchers WHERE session_id = ?", r.session_id);
-				})
-				.catch(() => {});
-		}
+		await Promise.allSettled(
+			rows.map((r) =>
+				this.session(r.session_id)
+					.watchEvent(r.kind, online, p)
+					.then((alive) => {
+						if (!alive) this.ctx.storage.sql.exec("DELETE FROM watchers WHERE session_id = ?", r.session_id);
+					}),
+			),
+		);
 	}
 
 	private session(id: string) {
@@ -166,7 +180,12 @@ export class ChannelDirectory extends DurableObject<Env> {
 			folded TEXT PRIMARY KEY, name TEXT NOT NULL, users INTEGER NOT NULL, topic TEXT NOT NULL,
 			modes TEXT NOT NULL DEFAULT '', secret INTEGER NOT NULL DEFAULT 0)`);
 		// Upgrade tables created by earlier versions.
-		for (const col of ["modes TEXT NOT NULL DEFAULT ''", "secret INTEGER NOT NULL DEFAULT 0"]) {
+		for (const col of [
+			"modes TEXT NOT NULL DEFAULT ''",
+			"secret INTEGER NOT NULL DEFAULT 0",
+			"created_at INTEGER NOT NULL DEFAULT 0",
+			"topic_at INTEGER NOT NULL DEFAULT 0",
+		]) {
 			try {
 				ctx.storage.sql.exec(`ALTER TABLE channels ADD COLUMN ${col}`);
 			} catch {
@@ -177,8 +196,8 @@ export class ChannelDirectory extends DurableObject<Env> {
 
 	async upsert(c: ChannelListing): Promise<void> {
 		this.ctx.storage.sql.exec(
-			"INSERT OR REPLACE INTO channels (folded, name, users, topic, modes, secret) VALUES (?, ?, ?, ?, ?, ?)",
-			fold(c.name), c.name, c.users, c.topic, c.modes ?? "", c.secret ? 1 : 0,
+			"INSERT OR REPLACE INTO channels (folded, name, users, topic, modes, secret, created_at, topic_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			fold(c.name), c.name, c.users, c.topic, c.modes ?? "", c.secret ? 1 : 0, c.createdAt ?? 0, c.topicAt ?? 0,
 		);
 	}
 
@@ -188,12 +207,12 @@ export class ChannelDirectory extends DurableObject<Env> {
 
 	async list(limit = 1000): Promise<ChannelListing[]> {
 		return this.ctx.storage.sql
-			.exec<{ name: string; users: number; topic: string; modes: string; secret: number }>(
-				"SELECT name, users, topic, modes, secret FROM channels ORDER BY users DESC LIMIT ?",
+			.exec<{ name: string; users: number; topic: string; modes: string; secret: number; created_at: number; topic_at: number }>(
+				"SELECT name, users, topic, modes, secret, created_at, topic_at FROM channels ORDER BY users DESC LIMIT ?",
 				limit,
 			)
 			.toArray()
-			.map((r) => ({ name: r.name, users: r.users, topic: r.topic, modes: r.modes, secret: r.secret === 1 }));
+			.map((r) => ({ name: r.name, users: r.users, topic: r.topic, modes: r.modes, secret: r.secret === 1, createdAt: r.created_at, topicAt: r.topic_at }));
 	}
 
 	async stats(): Promise<{ channels: number }> {

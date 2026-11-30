@@ -285,9 +285,14 @@ export class NetworkState extends DurableObject<Env> {
 
 	/** Server notice to opers whose snomask includes `letter`. */
 	async snotice(letter: string, text: string): Promise<void> {
+		const told: Promise<unknown>[] = [];
 		for (const r of this.ctx.storage.sql.exec<OnlineRow>("SELECT * FROM online WHERE oper_class IS NOT NULL AND snomask IS NOT NULL").toArray()) {
-			if (r.snomask?.includes(letter)) this.prunePromise(r.session_id, this.stub(r.session_id).serverNotice(text));
+			if (!r.snomask?.includes(letter)) continue;
+			const sent = this.stub(r.session_id).serverNotice(text);
+			this.prunePromise(r.session_id, sent);
+			told.push(sent);
 		}
+		await Promise.allSettled(told);
 	}
 
 	/** GLOBOPS / LOCOPS: to every online oper. */

@@ -109,7 +109,7 @@ const tests = {
 		chan.say({ l: [":x PRIVMSG #a :hi"], m: 1 });
 		chan.say({ l: [":x TOPIC #a :t"] });
 		assert.deepEqual(t.written, [":x TOPIC #a :t"]);
-		t.session.say({ f: "t" });
+		t.session.say({ f: "", c: "server-time" });
 		chan.say({ l: [":x PRIVMSG #a :hi"], m: 1 });
 		t.session.say({ l: [":irc.test 001 me :hi", "@time=2020-01-01T00:00:00.000Z :already tagged"] });
 		assert.match(t.written[1], /^@time=\d{4}-\d\d-\d\dT[\d:.]+Z :x PRIVMSG #a :hi$/);
@@ -242,6 +242,71 @@ const tests = {
 		await sleep(40);
 		assert.equal(t.opens.length, 2, "reconnected");
 		assert.deepEqual(t.written, []);
+		t.end();
+	},
+
+	async "a PING with nothing in flight is answered at once, without the session"() {
+		const t = setup();
+		t.gateway.fromClient(["PING :lag"]);
+		assert.deepEqual(t.written, [":irc.test PONG irc.test :lag"]);
+		assert.deepEqual(t.session.sent, [], "the session wasn't woken");
+		t.end();
+	},
+
+	async "a PONG waits for the replies to the commands before it"() {
+		const t = setup();
+		t.gateway.fromClient(["AWAY :gone", "PING one", "WHOIS x", "PING two"]);
+		assert.deepEqual(t.session.sent.map((m) => JSON.parse(m).l), [["AWAY :gone"], ["WHOIS x"]]);
+		assert.deepEqual(t.written, [], "no PONG before the session has answered");
+		t.session.say({ l: ["306 reply"] });
+		t.session.say({ a: 1 });
+		assert.deepEqual(t.written, ["306 reply", ":irc.test PONG irc.test :one"]);
+		t.gateway.fromClient(["PING three"]);
+		assert.equal(t.written.length, 2, "a later PING also waits for the WHOIS");
+		t.session.say({ l: ["318 reply"] });
+		t.session.say({ a: 1 });
+		assert.deepEqual(t.written.slice(2), ["318 reply", ":irc.test PONG irc.test :two", ":irc.test PONG irc.test :three"]);
+		t.gateway.fromClient(["PING four"]);
+		assert.equal(t.written.at(-1), ":irc.test PONG irc.test :four");
+		t.end();
+	},
+
+	async "each client gets the tags and lines it negotiated"() {
+		const t = setup();
+		const chan = await t.join("#a");
+		const msg = "@msgid=1;account=al;+react=x :al PRIVMSG #a :hi";
+		const lines = [msg, "@$c=message-tags;msgid=2 :al TAGMSG #a", "@$n=extended-join :al JOIN #a", "@$c=extended-join :al JOIN #a al :Al"];
+		chan.say({ l: lines });
+		assert.deepEqual(t.written, [":al PRIVMSG #a :hi", ":al JOIN #a"], "no capabilities: no tags, and the plain JOIN");
+		t.written.length = 0;
+		t.session.say({ c: "message-tags account-tag extended-join" });
+		chan.say({ l: lines });
+		assert.deepEqual(t.written, [msg, "@msgid=2 :al TAGMSG #a", ":al JOIN #a al :Al"]);
+		t.written.length = 0;
+		t.session.say({ c: "server-time" });
+		chan.say({ l: [msg] });
+		assert.match(t.written[0], /^@time=[^;]+ :al PRIVMSG #a :hi$/, "only the time tag");
+		t.end();
+	},
+
+	async "a line a client isn't due doesn't use up its one showing"() {
+		const t = setup();
+		const chan = await t.join("#a");
+		t.session.say({ c: "away-notify" });
+		t.session.say({ l: ["@$c=extended-monitor;$c=away-notify :al AWAY :out"], e: "ev1" });
+		assert.deepEqual(t.written, [], "not monitoring with extended-monitor");
+		chan.say({ l: ["@$c=away-notify :al AWAY :out"], e: "ev1" });
+		chan.say({ l: ["@$c=away-notify :al AWAY :out"], e: "ev1" });
+		assert.deepEqual(t.written, [":al AWAY :out"]);
+		t.end();
+	},
+
+	async "a labelled PING gets a labelled PONG, and a labelled PONG an ACK"() {
+		const t = setup();
+		t.session.say({ c: "labeled-response" });
+		t.gateway.fromClient(["@label=a1 PING :x", "@label=a2 PONG :x", "PONG :y", "PING"]);
+		assert.deepEqual(t.written, ["@label=a1 :irc.test PONG irc.test :x", "@label=a2 :irc.test ACK"]);
+		assert.deepEqual(t.session.sent.map((m) => JSON.parse(m).l), [["PING"]], "a PING with no token goes to the session");
 		t.end();
 	},
 

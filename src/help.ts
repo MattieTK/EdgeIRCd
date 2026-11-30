@@ -175,7 +175,7 @@ export const HELP: Record<string, string[]> = {
 		"  REGISTER <password> [email]     register your current nick (we email a code to confirm the address)",
 		"  CONFIRM <code>                  confirm your email with the emailed code",
 		"  RESEND                          email a new confirmation code",
-		"  IDENTIFY [account] <password>   log in (also: SASL PLAIN, or PASS account:password)",
+		"  IDENTIFY [account] <password>   log in (also: SASL PLAIN or SCRAM-SHA-256, or PASS account:password)",
 		"  LOGOUT                          log out",
 		"  INFO [nick]                     show registration details",
 		"  GHOST <nick> [password]         disconnect a session using your nick (alias RECOVER)",
@@ -185,6 +185,7 @@ export const HELP: Record<string, string[]> = {
 		"  SET EMAIL <address|NONE>        change your email; the new address must be confirmed",
 		"  DROP <password>                 delete your account",
 		"Codes expire (24h to confirm, 1h to reset) and emails are rate-limited.",
+		"Services administrators: SAREGISTER <account> <password> registers an account for someone, DROP <account> deletes one.",
 	],
 	CHANSERV: [
 		"ChanServ registers channels and manages access. /msg ChanServ <command> or /CS <command>:",
