@@ -7,8 +7,8 @@
 #
 # irctest expects a server with its own operator login and server name, so this doesn't use
 # your dev server or your .env: it copies the checkout into .irctest/server, gives the copy
-# the settings below, and runs `cf dev` there for the length of the run. Needs git, and uv
-# or Python 3.10+. Ports 6667 and IRCTEST_HTTP_PORT (5199) must be free.
+# the settings below, and runs `cf dev` there for the length of the run. Needs git, rsync,
+# and uv or Python 3.10+. Ports 6667 and IRCTEST_HTTP_PORT (5199) must be free.
 #
 # Environment:
 #   IRCTEST_SLOW=1        also run the two LIST tests that wait three minutes each
@@ -21,6 +21,13 @@ WORK="$ROOT/.irctest"
 REF=${IRCTEST_REF:-7d5d761}
 HTTP_PORT=${IRCTEST_HTTP_PORT:-5199}
 SERVER_PID=""
+# Python: become the leader of a new session, then run the command given as arguments.
+OWN_SESSION='import os, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+os.execvp(sys.argv[1], sys.argv[1:])'
 
 stop_server() {
 	if [ -n "$SERVER_PID" ]; then
@@ -32,10 +39,15 @@ stop_server() {
 	port_free
 }
 
+# True when something accepts connections on port 6667.
+listening() {
+	node -e 'require("node:net").connect(6667, "127.0.0.1").once("connect", () => process.exit(0)).once("error", () => process.exit(1))'
+}
+
 # Wait for port 6667 to be free (a server that was just stopped takes a moment to let go of it).
 port_free() {
 	i=0
-	while nc -z 127.0.0.1 6667 2>/dev/null; do
+	while listening; do
 		i=$((i + 1))
 		[ "$i" -le 40 ] || return 1
 		sleep 0.25
@@ -51,13 +63,13 @@ start_server() {
 	fi
 	rm -rf "$WORK/server/.cloudflare"
 	# On this machine only: the server has a well-known operator password.
-	# Job control puts it in a process group of its own, so that all of it can be stopped.
-	set -m
-	(cd "$WORK/server" && exec npx cf dev -- --host 127.0.0.1 --port "$HTTP_PORT" --strictPort) >"$WORK/server.log" 2>&1 &
+	# It gets a session of its own, so that all of its processes can be stopped together.
+	# (Not `set -m`: without a terminal, as in CI, some shells turn job control off.)
+	(cd "$WORK/server" && exec "$WORK/venv/bin/python" -c "$OWN_SESSION" \
+		npx cf dev -- --host 127.0.0.1 --port "$HTTP_PORT" --strictPort) >"$WORK/server.log" 2>&1 &
 	SERVER_PID=$!
-	set +m
 	i=0
-	until nc -z 127.0.0.1 6667 2>/dev/null; do
+	until listening; do
 		i=$((i + 1))
 		if [ "$i" -gt 120 ] || ! kill -0 "$SERVER_PID" 2>/dev/null; then
 			echo "The server did not start. See $WORK/server.log" >&2

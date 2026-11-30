@@ -147,9 +147,20 @@ npm run test:irctest      # the irctest protocol suite, against a throwaway serv
 `test:irctest` runs [irctest](https://github.com/progval/irctest), the test suite IRC servers
 share, with a controller for EdgeIRCd (`scripts/irctest/edgeircd.py`). It doesn't use your dev
 server or your `.env`: it copies the checkout into `.irctest/`, starts `cf dev` there with the
-operator login and server name irctest expects, and stops it afterwards. It needs git and uv
-(or Python 3.10+), and ports 6667 and 5199 free. The tests it skips are for IRCv3 drafts the
-server doesn't implement, a server password, and ASCII casemapping.
+operator login and server name irctest expects, and stops it afterwards. It needs git, rsync
+and uv (or Python 3.10+), and ports 6667 and 5199 free. The tests it skips are for IRCv3 drafts
+the server doesn't implement, a server password, and ASCII casemapping.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request, as three
+jobs: the typecheck, the unit tests and a build; the end-to-end suites against `cf dev`
+(all of the above except `test:gateway`, which needs a TLS certificate); and irctest.
+
+The jobs run on [cf-actions](https://github.com/MattieTK/cf-actions) runners (`cf-2cpu`),
+which are GitHub Actions jobs in Cloudflare Containers on your own account. They serve only
+private repositories that have the cf-actions GitHub App installed. To run the jobs on
+GitHub-hosted runners instead, set the repository variable `CI_RUNNER` to `ubuntu-latest`.
 
 Locally, `cf dev` simulates the email binding: nothing is actually sent, and each message is
 written to `.cloudflare/tmp/email/*/email-text/` (and `email-html/`), with its path printed in the dev log.
@@ -424,6 +435,7 @@ scripts/sockets.mjs    end-to-end test (channel sockets: ordering, NICK/QUIT, KI
 scripts/gateway-unit.mjs  unit test of the gateway (channel sockets, PING ordering, fitting lines to a client's capabilities)
 scripts/irctest.sh     runs the irctest protocol suite against a throwaway server
 scripts/irctest/edgeircd.py  the irctest controller for EdgeIRCd
+.github/workflows/ci.yml  CI: typecheck, unit tests, build, end-to-end suites, irctest
 ```
 
 ## License
