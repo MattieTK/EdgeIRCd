@@ -32,8 +32,10 @@ os.execvp(sys.argv[1], sys.argv[1:])'
 stop_server() {
 	if [ -n "$SERVER_PID" ]; then
 		# The whole process group: `cf dev` runs the server in child processes.
-		kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill "$SERVER_PID" 2>/dev/null || true
+		# (`kill -s TERM`, not `kill -TERM`: dash doesn't take `--` after the short form.)
+		kill -s TERM -- "-$SERVER_PID" 2>/dev/null || kill "$SERVER_PID" 2>/dev/null || true
 		wait "$SERVER_PID" 2>/dev/null || true
+		port_free || kill -s KILL -- "-$SERVER_PID" 2>/dev/null || true
 		SERVER_PID=""
 	fi
 	port_free
