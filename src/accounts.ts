@@ -161,18 +161,69 @@ export class Account extends DurableObject<Env> {
 
 	/** Check a password. `requester` is who is asking (see requesterKey): failures count against it alone. */
 	async verify(password: string, requester = "unknown"): Promise<{ ok: boolean; name?: string; instance?: string; error?: string }> {
+		const row = this.admit(requester);
+		if ("error" in row) return { ok: false, error: row.error };
+		if (!(await checkPassword(password, row.hash))) return { ok: false, error: "Invalid password." };
+		return this.admitted(row, requester);
+	}
+
+	/**
+	 * SCRAM-SHA-256 (RFC 5802, RFC 7677), first step: the salt and iteration count the client
+	 * needs. The stored PBKDF2-SHA256 hash is exactly SCRAM's SaltedPassword, so the same
+	 * stored value serves both PLAIN and SCRAM.
+	 */
+	async scramStart(): Promise<{ salt: string; iterations: number } | null> {
+		const [algo, iterations, salt] = this.row()?.hash.split("$") ?? [];
+		return algo === "pbkdf2-sha256" && salt ? { salt, iterations: Number(iterations) } : null;
+	}
+
+	/**
+	 * SCRAM-SHA-256, last step: check the client's proof over `authMessage`. On success,
+	 * `signature` is the server's proof that it knows the password too. Counts as a login
+	 * attempt exactly like verify().
+	 */
+	async scramFinish(
+		authMessage: string,
+		proof: string,
+		requester = "unknown",
+	): Promise<{ ok: boolean; name?: string; instance?: string; signature?: string; error?: string }> {
+		const row = this.admit(requester);
+		if ("error" in row) return { ok: false, error: row.error };
+		const wrong = { ok: false, error: "Invalid password." };
+		const [algo, , , hash] = row.hash.split("$");
+		if (algo !== "pbkdf2-sha256" || !hash) return wrong;
+		const salted = unb64(hash);
+		const storedKey = new Uint8Array(await crypto.subtle.digest("SHA-256", await hmac(salted, "Client Key")));
+		const clientSignature = await hmac(storedKey, authMessage);
+		let given: Uint8Array;
+		try {
+			given = unb64(proof);
+		} catch {
+			return wrong;
+		}
+		if (given.byteLength !== clientSignature.byteLength) return wrong;
+		// The proof is the client's key XORed with the signature: undo that and compare what it hashes to.
+		const clientKey = given.map((b, i) => b ^ clientSignature[i]);
+		const hashed = new Uint8Array(await crypto.subtle.digest("SHA-256", clientKey));
+		if (!crypto.subtle.timingSafeEqual(hashed, storedKey)) return wrong;
+		const res = this.admitted(row, requester);
+		if (!res.ok) return res;
+		return { ...res, signature: b64(await hmac(await hmac(salted, "Server Key"), authMessage)) };
+	}
+
+	/** What a login attempt has to pass before its password is looked at. Counts the attempt. */
+	private admit(requester: string): AccountRow | { error: string } {
 		const row = this.row();
-		if (!row) return { ok: false, error: "That account is not registered." };
+		if (!row) return { error: "That account is not registered." };
 		const sql = this.ctx.storage.sql;
 		const now = Date.now();
 		sql.exec("DELETE FROM login_failures WHERE first_at < ? AND locked_until < ?", now - LOCKOUT_MS, now);
 		const mine = sql.exec<{ locked_until: number }>("SELECT locked_until FROM login_failures WHERE requester = ?", requester).toArray()[0];
-		if (mine && mine.locked_until > now) return { ok: false, error: "Too many failed attempts. Try again in a few minutes." };
+		if (mine && mine.locked_until > now) return { error: "Too many failed attempts. Try again in a few minutes." };
 		if (!this.known(requester)) {
 			const recent = sql.exec<{ n: number | null }>("SELECT SUM(failures) AS n FROM login_failures").one().n ?? 0;
 			if (recent >= GUARD_FAILURES) {
 				return {
-					ok: false,
 					error: "After many failed logins, this account is only accepting logins from addresses it has seen before. Try again in a few minutes, or reset the password by email with RESETPASS.",
 				};
 			}
@@ -184,8 +235,12 @@ export class Account extends DurableObject<Env> {
 			requester, now,
 		);
 		sql.exec("UPDATE login_failures SET locked_until = ? WHERE requester = ? AND failures >= ?", now + LOCKOUT_MS, requester, MAX_FAILURES);
+		return row;
+	}
 
-		if (!(await checkPassword(password, row.hash))) return { ok: false, error: "Invalid password." };
+	/** A login attempt that got the password right: forget its failures and log the visit. */
+	private admitted(row: AccountRow, requester: string): { ok: boolean; name?: string; instance?: string; error?: string } {
+		const sql = this.ctx.storage.sql;
 		const current = this.row();
 		if (!current || current.instance !== row.instance) return { ok: false, error: "That account is not registered." }; // dropped meanwhile
 		sql.exec("DELETE FROM login_failures WHERE requester = ?", requester);
@@ -457,6 +512,11 @@ export class Account extends DurableObject<Env> {
 
 const b64 = (buf: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+async function hmac(key: Uint8Array, data: string): Promise<Uint8Array> {
+	const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	return new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(data)));
+}
 
 async function derive(password: string, salt: Uint8Array, iterations: number): Promise<ArrayBuffer> {
 	const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);

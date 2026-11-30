@@ -13,7 +13,8 @@
 		"test:gateway": "node scripts/gateway.mjs 127.0.0.1 6667",
 		"test:sockets": "node scripts/sockets.mjs 127.0.0.1 6667",
 		"test:unit": "node --no-warnings scripts/gateway-unit.mjs",
-		"test:security": "node scripts/security.mjs 127.0.0.1 6667 http://127.0.0.1:5173"
+		"test:security": "node scripts/security.mjs 127.0.0.1 6667 http://127.0.0.1:5173",
+		"test:irctest": "sh scripts/irctest.sh"
 	},
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "beta",
@@ -23,5 +24,18 @@
 	},
 	"description": "EdgeIRCd: a scalable IRC server on Cloudflare Workers, where each connection and each channel is a Durable Object",
 	"license": "MIT",
-	"version": "0.1.0"
+	"version": "0.1.0",
+	"cloudflare": {
+		"bindings": {
+			"OPERS": {
+				"description": "IRC operator logins, as `name:password:class`. For a first administrator use `admin:<a long random password>:netadmin`. Leave empty to have no password logins."
+			},
+			"CLOAK_KEY": {
+				"description": "**Required.** The key that hides users' addresses from each other. Generate one with `openssl rand -hex 32`. The server refuses every connection without it."
+			},
+			"CLOUDFLARE_DNS_TOKEN": {
+				"description": "Optional, for TLS on raw IRC connections: a Cloudflare [API token](https://dash.cloudflare.com/profile/api-tokens) with Zone:Read and DNS:Edit on the zone that holds the server's hostname. Leave empty if you only use the web client."
+			}
+		}
+	}
 }

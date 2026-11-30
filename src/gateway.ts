@@ -9,6 +9,8 @@
 //
 // The gateway also does the per-connection work that would otherwise need a
 // timer in the session: PING/PONG keepalive, ping timeouts and flood control.
+// And it fits every line to its client: everyone is sent the same line, and the
+// gateway keeps the tags (and the lines) its client negotiated (see `shape`).
 //
 // Channel traffic takes a shortcut. A Durable Object pays for every call it
 // makes to another object but nothing for messages it sends down a WebSocket,
@@ -24,12 +26,14 @@
 //                      {p: 1}            keepalive, answered without waking the session
 //   session → gateway  {l: lines, e?}    lines for the client; e names an event to show only once
 //                      {o: 0|1}          flood-control exemption (IRC operators)
-//                      {f: "dt"}         d: deaf (user mode +d), t: wants server-time tags
+//                      {f: "d"}          d: deaf (user mode +d)
+//                      {c: "cap cap"}    the capabilities the client has negotiated (see `shape`)
 //                      {j: channel}      joined: open a socket to this channel
 //                      {x: channel}      parted: close it and drop anything still arriving
 //                      {k: channel}      removed by the channel: read what it already sent, then close
 //                      {s: [channel, token]}  everything the channel sent through the session
 //                                        before its socket opened has now been written
+//                      {a: 1}            finished one {l: lines} message (see `owed` below)
 //                      {b: 1}            goodbye; the session closes the socket next
 //
 // and on a WebSocket from a channel:
@@ -102,7 +106,10 @@ interface Subscription {
 /** A line held for more than this many frames is released anyway. */
 const MAX_HELD_FRAMES = 500;
 
-const PING_PONG = /^(?:@\S+ +)?(?::\S+ +)?(PING|PONG)(?: +:?(.*))?$/i;
+const PING_PONG = /^(?:@(\S+) +)?(?::\S+ +)?(PING|PONG)(?: +:?(.*))?$/i;
+
+/** The capability a client must have negotiated to be sent each tag; any other tag needs message-tags. */
+const TAG_CAPS: Record<string, string> = { time: "server-time", account: "account-tag", label: "labeled-response", batch: "batch" };
 
 /** Where the gateway writes lines for the client. */
 export interface ClientSink {
@@ -146,6 +153,15 @@ export class Gateway {
 	private lastActivity = Date.now();
 	private lastUpstream = Date.now();
 	private pingSentAt = 0;
+	/** Messages of client lines sent to the session, and how many of them it has finished. */
+	private sent = 0;
+	private acked = 0;
+	/**
+	 * PONGs not sent yet. Clients use PING to find out when the server has answered everything
+	 * before it, so a PONG must not overtake the replies to earlier commands: it waits here
+	 * until the session has finished the messages sent before the PING.
+	 */
+	private owed: { after: number; pong: string }[] = [];
 	private heartbeat: ReturnType<typeof setInterval>;
 	private cipherSent = false;
 	/** No more client input is accepted (we're waiting for the session's goodbye). */
@@ -153,7 +169,7 @@ export class Gateway {
 	private finished = false;
 	private saidGoodbye = false;
 	private deaf = false;
-	private serverTime = false;
+	private caps = new Set<string>();
 	/** Channel sockets, by casefolded channel name. */
 	private subs = new Map<string, Subscription>();
 	private seenEvents = new Set<string>();
@@ -204,7 +220,7 @@ export class Gateway {
 	clientGone(reason: string) {
 		if (this.finished) return;
 		// Lines still held back by flood control (often a QUIT) go through first.
-		if (this.queue.length && !this.closing) this.sendUpstream({ l: this.queue.splice(0) });
+		if (this.queue.length && !this.closing) this.forward(this.queue.splice(0));
 		this.sendUpstream({ q: reason });
 		this.finish();
 	}
@@ -224,22 +240,29 @@ export class Gateway {
 			take = this.queue.splice(0, Math.floor(this.tokens));
 			this.tokens -= take.length;
 		}
-		const forward: string[] = [];
+		let forward: string[] = [];
 		for (const line of take) {
 			const m = PING_PONG.exec(line);
-			if (!m) forward.push(line);
-			// PING and PONG are answered here, so keepalive never wakes the session.
-			else if (m[1].toUpperCase() === "PING") this.toClient([fmt(this.server, "PONG", this.server, m[2] ?? "")]);
-		}
-		if (forward.length) {
-			const msg: { l: string[]; c?: string } = { l: forward };
-			if (!this.cipherSent) {
-				const c = this.cipher();
-				if (c) msg.c = c;
-				this.cipherSent = true;
+			if (!m) {
+				forward.push(line);
+				continue;
 			}
-			this.sendUpstream(msg);
+			// PING and PONG are answered here, so keepalive never wakes the session.
+			const label = /(?:^|;)label=([^;]*)/.exec(m[1] ?? "")?.[1];
+			const ping = m[2].toUpperCase() === "PING";
+			if (ping && !m[3]) {
+				forward.push(line); // no token: the session answers with an error
+				continue;
+			}
+			// A labelled command is always answered: a PONG gets a bare ACK (labeled-response).
+			if (!ping && !(label && this.caps.has("labeled-response"))) continue;
+			this.forward(forward);
+			forward = [];
+			const pong = (label ? `@label=${label} ` : "") + (ping ? fmt(this.server, "PONG", this.server, m[3]) : fmt(this.server, "ACK"));
+			if (this.acked === this.sent) this.toClient([pong]);
+			else this.owed.push({ after: this.sent, pong });
 		}
+		this.forward(forward);
 		if (this.queue.length) {
 			const wait = ((1 - (this.tokens % 1)) / FLOOD_RATE_PER_SEC) * 1000;
 			this.drainTimer = setTimeout(() => {
@@ -247,6 +270,19 @@ export class Gateway {
 				this.drain();
 			}, Math.max(wait, 10));
 		}
+	}
+
+	/** Send client lines to the session, which answers {a: 1} when it has finished them. */
+	private forward(lines: string[]) {
+		if (!lines.length) return;
+		const msg: { l: string[]; c?: string } = { l: lines };
+		if (!this.cipherSent) {
+			const c = this.cipher();
+			if (c) msg.c = c;
+			this.cipherSent = true;
+		}
+		this.sent++;
+		this.sendUpstream(msg);
 	}
 
 	private sendUpstream(msg: object) {
@@ -261,21 +297,24 @@ export class Gateway {
 	// ── session → client ──────────────────────────────────────────────────────
 
 	private fromSession(data: string | ArrayBuffer) {
-		let msg: { l?: string[]; e?: string; o?: number; f?: string; j?: string; x?: string; k?: string; s?: [string, string]; b?: number };
+		let msg: { l?: string[]; e?: string; a?: number; o?: number; f?: string; c?: string; j?: string; x?: string; k?: string; s?: [string, string]; b?: number };
 		try {
 			msg = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
 		} catch {
 			return;
 		}
-		if (msg.l && this.firstSight(msg.e)) this.toClient(msg.l);
+		if (msg.l) this.toClient(msg.l, msg.e);
+		if (msg.a) {
+			this.acked += msg.a;
+			const due = this.owed.findIndex((o) => o.after > this.acked);
+			this.toClient(this.owed.splice(0, due < 0 ? this.owed.length : due).map((o) => o.pong));
+		}
 		if (msg.o !== undefined) {
 			this.exempt = !!msg.o;
 			this.drain();
 		}
-		if (msg.f !== undefined) {
-			this.deaf = msg.f.includes("d");
-			this.serverTime = msg.f.includes("t");
-		}
+		if (msg.f !== undefined) this.deaf = msg.f.includes("d");
+		if (msg.c !== undefined) this.caps = new Set(msg.c.split(" "));
 		if (msg.j) this.subscribe(msg.j);
 		if (msg.x) this.unsubscribe(msg.x, false);
 		if (msg.k) this.leaving(msg.k);
@@ -289,16 +328,54 @@ export class Gateway {
 		if (msg.b) this.saidGoodbye = true;
 	}
 
-	private toClient(lines: string[]) {
+	/**
+	 * Write lines to the client. `event` names something that can arrive more than once
+	 * (a QUIT seen through two channels): only the first copy this client is due is shown.
+	 */
+	private toClient(lines: string[], event?: string) {
 		if (this.finished || !lines.length) return;
-		if (this.serverTime) {
-			const tag = `@time=${new Date().toISOString()} `;
-			lines = lines.map((l) => (l.startsWith("@") ? l : tag + l));
+		const time = this.caps.has("server-time") ? `time=${new Date().toISOString()}` : "";
+		const out: string[] = [];
+		for (const line of lines) {
+			const shaped = this.shape(line, time);
+			if (shaped !== undefined) out.push(shaped);
 		}
-		if (!this.client.write(lines)) this.disconnect("SendQ exceeded");
+		if (!out.length || !this.firstSight(event)) return;
+		if (!this.client.write(out)) this.disconnect("SendQ exceeded");
 	}
 
-	/** False if a line with this event name was already shown (a QUIT seen through another channel). */
+	/**
+	 * Fit a line to what this client negotiated. Everyone in a channel is sent the same
+	 * line, carrying every tag anyone might want; each gateway keeps the tags its client
+	 * asked for. Two tags are instructions to the gateway and never reach a client:
+	 * `$c=cap,cap` drops the line unless the client has all of those capabilities, and
+	 * `$n=cap,cap` drops it if the client has any of them (so a line can be sent in two
+	 * forms, such as JOIN with and without extended-join).
+	 * Returns undefined for a line this client doesn't get.
+	 */
+	private shape(line: string, time: string): string | undefined {
+		if (line.charCodeAt(0) !== 64 /* @ */) return time ? `@${time} ${line}` : line;
+		const sp = line.indexOf(" ");
+		const keep: string[] = [];
+		let timed = false;
+		for (const tag of line.slice(1, sp).split(";")) {
+			const eq = tag.indexOf("=");
+			const key = eq === -1 ? tag : tag.slice(0, eq);
+			if (key === "$c" || key === "$n") {
+				const named = tag.slice(eq + 1).split(",");
+				if (key === "$c" ? !named.every((c) => this.caps.has(c)) : named.some((c) => this.caps.has(c))) return undefined;
+				continue;
+			}
+			if (!this.caps.has(TAG_CAPS[key] ?? "message-tags")) continue;
+			if (key === "time") timed = true;
+			keep.push(tag);
+		}
+		if (time && !timed) keep.unshift(time);
+		const rest = line.slice(sp + 1);
+		return keep.length ? `@${keep.join(";")} ${rest}` : rest;
+	}
+
+	/** False if a line with this event name was already shown. */
 	private firstSight(event: string | undefined): boolean {
 		if (!event) return true;
 		if (this.seenEvents.has(event)) return false;
@@ -373,8 +450,8 @@ export class Gateway {
 	}
 
 	private channelLines(frame: ChannelFrame) {
-		if (!frame.l || (frame.m && this.deaf) || !this.firstSight(frame.e)) return;
-		this.toClient(frame.l);
+		if (!frame.l || (frame.m && this.deaf)) return;
+		this.toClient(frame.l, frame.e);
 	}
 
 	/** Start passing a channel socket's lines to the client, beginning with any that were held. */

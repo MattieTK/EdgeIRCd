@@ -20,6 +20,7 @@ import {
 import {
 	chunkWords,
 	clean,
+	clip,
 	fmt,
 	fold,
 	hasFormatting,
@@ -28,12 +29,18 @@ import {
 	MAX_MODES,
 	matchMask,
 	normalizeMask,
+	onlyWith,
+	onlyWithout,
 	stripFormatting,
 	TOPICLEN,
+	whoLine,
+	whoMatches,
+	withTags,
 } from "./protocol.ts";
 import { CHANNEL_LEFT, KEEPALIVE } from "./gateway.ts";
 import type { IrcSession } from "./session.ts";
-import { type Actor, type MemberInfo, type PeersResult, type Reply, prefixOf } from "./types.ts";
+import { type Actor, type MemberInfo, type PeersResult, type Reply, type WhoRow, type Whox, prefixOf } from "./types.ts";
+import { nickShard } from "./registry.ts";
 
 interface Member extends MemberInfo {
 	/** Subset of "qaohv". */
@@ -96,11 +103,16 @@ interface ModeOptions {
 	source?: string;
 	/** Skip permission checks (ChanServ, SAMODE). */
 	asServer?: boolean;
+	/** Casefolded nicks among the arguments that nobody is using. */
+	noSuchNick?: string[];
 }
 
 /** Stored as the id of a founder whose account no longer exists: it matches nobody. */
 const NO_ACCOUNT = "-";
 
+/** A channel with more members than this tells the directory (LIST) about its changes at most every DIRECTORY_COALESCE_MS. */
+const SMALL_CHANNEL = 10;
+const DIRECTORY_COALESCE_MS = 2000;
 /** Batching window for deliveries in a busy channel. */
 const COALESCE_MS = 50;
 /**
@@ -136,6 +148,9 @@ export class IrcChannel extends DurableObject<Env> {
 	private meta: Meta = { ...DEFAULT_META };
 	private sessionStubs = new Map<string, DurableObjectStub<IrcSession>>();
 	private directoryTimer: ReturnType<typeof setTimeout> | undefined;
+	private lastDirectoryPush = 0;
+	/** The update to the directory that is on its way, if any. */
+	private directoryPush: Promise<void> = Promise.resolve();
 	/** Lines waiting for each member's session, sent as one deliver() call per recipient. */
 	private outbox = new Map<string, { lines: string[]; channelMessage: boolean[] }>();
 	/** Members' gateway WebSockets, by session id. Rebuilt from the runtime after hibernation. */
@@ -265,7 +280,7 @@ export class IrcChannel extends DurableObject<Env> {
 			if (this.has("i") && !invited && !this.matchesList("I", me))
 				return fail(fmt(s, "473", n, chan, "Cannot join channel (+i)"));
 			if (this.meta.key && key !== this.meta.key) return fail(fmt(s, "475", n, chan, "Cannot join channel (+k)"));
-			if (this.meta.limit && this.members.size >= this.meta.limit)
+			if (this.meta.limit && this.members.size >= this.meta.limit && !invited)
 				return fail(fmt(s, "471", n, chan, "Cannot join channel (+l)"));
 		}
 		this.ctx.storage.sql.exec("DELETE FROM invites WHERE folded = ?", fold(n));
@@ -280,9 +295,14 @@ export class IrcChannel extends DurableObject<Env> {
 		const member: Member = { ...stripActor(me), ranks: creator ? "o" : "" };
 		this.putMember(member);
 
-		const joinLine = fmt(prefixOf(me), "JOIN", chan);
-		this.broadcast([joinLine], me.sessionId);
-		const lines = [joinLine];
+		// Two forms of the JOIN line; each client gets the one it negotiated (extended-join).
+		const joinLines = [
+			onlyWithout("extended-join", fmt(prefixOf(me), "JOIN", chan)),
+			onlyWith("extended-join", fmt(prefixOf(me), "JOIN", chan, me.account || "*", me.realname)),
+		];
+		const awayLine = me.away ? [onlyWith("away-notify", fmt(prefixOf(me), "AWAY", me.away))] : [];
+		this.broadcast([...joinLines, ...awayLine], me.sessionId);
+		const lines = [...joinLines];
 
 		const auto = this.registered ? autoRanks(this.accessLevel(me.account, me.accountId)) : "";
 		if (auto) {
@@ -294,6 +314,7 @@ export class IrcChannel extends DurableObject<Env> {
 		if (this.meta.entrymsg) lines.push(fmt(this.chanserv, "NOTICE", n, `[${chan}] ${this.meta.entrymsg}`));
 		if (override) this.snotice("e", `${n} was forced to join ${chan} (override)`);
 		this.scheduleDirectoryUpdate();
+		await this.directoryPush; // a new channel is in LIST by the time its creator has joined
 		return { ok: true, lines, secret: this.isSecret(), ranks: this.members.get(me.sessionId)?.ranks ?? "" };
 	}
 
@@ -306,6 +327,7 @@ export class IrcChannel extends DurableObject<Env> {
 		this.broadcast([line], sessionId);
 		this.removeMember(sessionId);
 		this.afterLeave();
+		await this.directoryPush;
 		return { ok: true, lines: [line] };
 	}
 
@@ -341,35 +363,49 @@ export class IrcChannel extends DurableObject<Env> {
 		return { peers };
 	}
 
-	/** Account, away, oper or host changes. Applies ChanServ auto-modes after IDENTIFY. */
-	async updateMember(sessionId: string, patch: Partial<MemberInfo>): Promise<void> {
+	/**
+	 * Account, away, oper or host changes. Applies ChanServ auto-modes after IDENTIFY.
+	 * `line` is what the other members are shown about the change (AWAY, ACCOUNT, CHGHOST,
+	 * SETNAME); it is handled like the NICK line in rename().
+	 */
+	async updateMember(sessionId: string, patch: Partial<MemberInfo>, line?: string, event?: string): Promise<PeersResult> {
 		if ("account" in patch) await this.bindLegacy();
 		const m = this.members.get(sessionId);
-		if (!m) return;
+		if (!m) return { peers: [] };
 		const accountChanged = ("account" in patch && patch.account !== m.account) || ("accountId" in patch && patch.accountId !== m.accountId);
 		Object.assign(m, patch);
 		this.putMember(m);
+		let peers: string[] = [];
+		if (line && event) {
+			this.flush();
+			peers = this.tellOnce(line, event, sessionId);
+		}
 		if (accountChanged && this.registered && m.account) {
 			const missing = [...autoRanks(this.accessLevel(m.account, m.accountId))].filter((r) => !m.ranks.includes(r)).join("");
 			if (missing)
 				this.applyModes(null, `+${missing}`, [...missing].map(() => m.nick), { source: this.chanserv, asServer: true }, null);
 		}
+		return { peers };
 	}
 
 	// ── messaging ─────────────────────────────────────────────────────────────
 
-	/** PRIVMSG / NOTICE to the channel, or to members at or above a rank with `@#chan`. */
+	/**
+	 * PRIVMSG / NOTICE / TAGMSG to the channel, or to members at or above a rank with `@#chan`.
+	 * `tags` are the message's tags (msgid, account, client-only tags), without the leading @.
+	 */
 	async message(
 		sender: Actor,
-		command: "PRIVMSG" | "NOTICE",
+		command: "PRIVMSG" | "NOTICE" | "TAGMSG",
 		target: string,
 		text: string,
 		minLevel: number = Level.none,
+		tags = "",
 	): Promise<Reply> {
 		const s = this.server;
 		const m = this.members.get(sender.sessionId);
 		const chan = this.meta.name || target;
-		const notice = command === "NOTICE";
+		const notice = command !== "PRIVMSG";
 		const deny = (why: string) => (notice ? fail() : fail(fmt(s, "404", sender.nick, chan, `Cannot send to channel (${why})`)));
 		if (!this.exists || (this.members.size === 0 && !m)) {
 			return notice ? fail() : fail(fmt(s, "403", sender.nick, target, "No such channel"));
@@ -383,17 +419,20 @@ export class IrcChannel extends DurableObject<Env> {
 			if (level < Level.voice && this.isBanned(sender, false)) return deny("You are banned");
 			if (this.has("c") && hasFormatting(text)) return deny("Color is not permitted in this channel");
 			if (this.has("C") && isCtcp(text)) return deny("CTCPs are not permitted in this channel");
-			if (this.has("T") && notice) return deny("Notices are not permitted in this channel");
+			if (this.has("T") && command === "NOTICE") return deny("Notices are not permitted in this channel");
 		}
 		const body = this.has("S") ? stripFormatting(clean(text)) : clean(text);
 		const prefixChar = minLevel ? (RANKS.find((r) => r.level === minLevel)?.prefix ?? "") : "";
-		const line = fmt(prefixOf(sender), command, prefixChar + chan, body);
+		const line =
+			command === "TAGMSG"
+				? onlyWith("message-tags", withTags(tags, fmt(prefixOf(sender), command, prefixChar + chan)))
+				: withTags(tags, clip(fmt(prefixOf(sender), command, prefixChar + chan, body)));
 		const frame = this.frame([line], true);
 		for (const [id, member] of this.members) {
 			if (id === sender.sessionId || rankLevel(member.ranks) < minLevel) continue;
 			this.send(id, [line], true, frame);
 		}
-		return { ok: true, lines: [] };
+		return { ok: true, lines: [], echo: line };
 	}
 
 	async topic(actor: Actor, name: string, newTopic: string | undefined): Promise<Reply> {
@@ -425,21 +464,33 @@ export class IrcChannel extends DurableObject<Env> {
 		return this.namesLines(actor);
 	}
 
-	async who(actor: Actor, name: string): Promise<string[]> {
+	async who(actor: Actor, name: string, whox?: Whox): Promise<string[]> {
 		const s = this.server;
 		const lines: string[] = [];
 		const visible = this.members.has(actor.sessionId) || !this.isSecret() || hasPriv(actor.operClass, "see");
 		if (this.exists && visible) {
-			for (const m of this.members.values()) {
-				const flags =
-					(m.away ? "G" : "H") +
-					(m.operClass && (!m.hideOper || hasPriv(actor.operClass, "see")) ? "*" : "") +
-					rankPrefix(m.ranks, actor.multiPrefix);
-				lines.push(fmt(s, "352", actor.nick, this.meta.name, m.user, m.host, s, m.nick, flags, `0 ${m.realname}`));
-			}
+			for (const m of this.members.values()) lines.push(whoLine(s, actor.nick, this.whoRow(m, actor, true), whox));
 		}
-		lines.push(fmt(s, "315", actor.nick, this.meta.name || name, "End of /WHO list."));
+		lines.push(fmt(s, "315", actor.nick, name, "End of /WHO list."));
 		return lines;
+	}
+
+	/**
+	 * The members matching a WHO mask, for a requester who is in the channel: sharing a
+	 * channel is what lets someone see an invisible (+i) user in a mask search.
+	 */
+	async whoMatch(actor: Actor, mask: string): Promise<WhoRow[]> {
+		if (!this.members.has(actor.sessionId)) return [];
+		return [...this.members.values()].filter((m) => whoMatches(mask, m)).map((m) => this.whoRow(m, actor, false));
+	}
+
+	private whoRow(m: Member, actor: Actor, inChannel: boolean): WhoRow {
+		const flags =
+			(m.away ? "G" : "H") +
+			(m.bot ? "B" : "") +
+			(m.operClass && (!m.hideOper || hasPriv(actor.operClass, "see")) ? "*" : "") +
+			(inChannel ? rankPrefix(m.ranks, actor.multiPrefix) : "");
+		return { channel: inChannel ? this.meta.name : "*", user: m.user, host: m.host, nick: m.nick, flags, account: m.account, realname: m.realname };
 	}
 
 	async kick(actor: Actor, name: string, targetNick: string, reason: string, opts: ModeOptions = {}): Promise<Reply> {
@@ -488,7 +539,12 @@ export class IrcChannel extends DurableObject<Env> {
 			return fail(fmt(s, "482", n, chan, "You must be at least half-operator to invite to an invite-only channel"));
 		if (this.findByNick(targetNick)) return fail(fmt(s, "443", n, targetNick, chan, "is already on channel"));
 		this.ctx.storage.sql.exec("INSERT OR REPLACE INTO invites (folded) VALUES (?)", fold(targetNick));
-		this.toRank(Level.halfop, fmt(s, "NOTICE", `%${chan}`, `${n} invited ${targetNick} into the channel.`), actor.sessionId);
+		// Half-operators and above are told: an INVITE line for those that asked for it (invite-notify), a notice for the rest.
+		const told = fmt(s, "NOTICE", `%${chan}`, `${n} invited ${targetNick} into the channel.`);
+		for (const [id, member] of this.members) {
+			if (id === actor.sessionId || rankLevel(member.ranks) < Level.halfop) continue;
+			this.send(id, [onlyWithout("invite-notify", told), onlyWith("invite-notify", fmt(prefixOf(actor), "INVITE", targetNick, chan))]);
+		}
 		return { ok: true, lines: [fmt(s, "341", n, targetNick, chan)] };
 	}
 
@@ -541,7 +597,15 @@ export class IrcChannel extends DurableObject<Env> {
 				],
 			};
 		}
-		return this.applyModes(actor, modestr, args, opts);
+		// A rank for someone who isn't here: 441 if they're online somewhere, 401 if there's no such nick.
+		const absent = [...new Set(args.filter((a) => /^[^#!@*?:.]+$/.test(a) && !this.findByNick(a)))].slice(0, MAX_MODES);
+		if (absent.length && [...modestr].some((ch) => RANK_MODES.includes(ch))) {
+			const found = await Promise.all(absent.map((a) => nickShard(this.env, a).lookup(a).catch(() => "unknown")));
+			opts = { ...opts, noSuchNick: absent.filter((_, i) => !found[i]).map(fold) };
+		}
+		const res = this.applyModes(actor, modestr, args, opts);
+		await this.directoryPush; // a channel made secret is out of LIST by the time the MODE is answered
+		return res;
 	}
 
 	/**
@@ -596,7 +660,8 @@ export class IrcChannel extends DurableObject<Env> {
 				if (!targetNick) continue;
 				const t = this.findByNick(targetNick);
 				if (!t) {
-					errors.push(fmt(s, "441", n, targetNick, chan, "They aren't on that channel"));
+					if (opts.noSuchNick?.includes(fold(targetNick))) errors.push(fmt(s, "401", n, targetNick, "No such nick/channel"));
+					else errors.push(fmt(s, "441", n, targetNick, chan, "They aren't on that channel"));
 					continue;
 				}
 				const isSelfRemoval = sign === "-" && t.sessionId === actor?.sessionId;
@@ -709,7 +774,7 @@ export class IrcChannel extends DurableObject<Env> {
 		}
 		if (secretBefore !== this.isSecret()) {
 			for (const id of this.members.keys()) this.stub(id).channelState(fold(chan), { secret: this.isSecret() }).catch(() => {});
-			this.scheduleDirectoryUpdate();
+			this.scheduleDirectoryUpdate(true);
 		}
 		return { ok: true, lines: except ? [line, ...errors] : errors };
 	}
@@ -1244,16 +1309,28 @@ export class IrcChannel extends DurableObject<Env> {
 		this.env.NETWORK.getByName("global").snotice(mask, text).catch(() => {});
 	}
 
-	/** Coalesce LIST updates so busy channels don't hammer the directory. */
-	private scheduleDirectoryUpdate() {
-		if (this.directoryTimer) return;
-		this.directoryTimer = setTimeout(() => {
+	/**
+	 * Tell the directory (LIST) about a change. A small channel does so every time, so its
+	 * LIST entry is exact. In a bigger one the first change after a quiet spell goes at once
+	 * and the ones that follow closely are coalesced, so a busy channel doesn't hammer the
+	 * directory. `now` skips the wait, for a change that mustn't lag (the channel became secret).
+	 */
+	private scheduleDirectoryUpdate(now = false) {
+		const push = () => {
+			if (this.directoryTimer) clearTimeout(this.directoryTimer);
 			this.directoryTimer = undefined;
 			if (!this.members.size) return;
-			this.env.DIRECTORY.getByName("global")
-				.upsert({ name: this.meta.name, users: this.members.size, topic: this.meta.topic, modes: this.meta.flags, secret: this.isSecret() })
+			this.lastDirectoryPush = Date.now();
+			this.directoryPush = this.env.DIRECTORY.getByName("global")
+				.upsert({
+					name: this.meta.name, users: this.members.size, topic: this.meta.topic, modes: this.meta.flags, secret: this.isSecret(),
+					createdAt: Math.floor(this.meta.createdAt / 1000), topicAt: this.meta.topicAt,
+				})
 				.catch(() => {});
-		}, 2000);
+		};
+		const wait = this.lastDirectoryPush + DIRECTORY_COALESCE_MS - Date.now();
+		if (now || wait <= 0 || this.members.size <= SMALL_CHANNEL) return push();
+		this.directoryTimer ??= setTimeout(push, wait);
 	}
 
 	private modeString(showKey: boolean) {

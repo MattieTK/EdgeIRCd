@@ -16,6 +16,8 @@ export interface MemberInfo {
 	unkickable?: boolean;
 	/** Oper user mode +H. */
 	hideOper?: boolean;
+	/** User mode +B. */
+	bot?: boolean;
 }
 
 /** A member plus per-request options. */
@@ -33,6 +35,8 @@ export interface Reply {
 	/** JOIN only: whether the channel is +s/+p and the joiner's ranks. */
 	secret?: boolean;
 	ranks?: string;
+	/** A message that was sent: the line as the members got it, for echo-message. */
+	echo?: string;
 }
 
 /** Result of a membership change that other sessions must hear about once. */
@@ -63,6 +67,25 @@ export interface WhoisInfo {
 	sessionId: string;
 }
 
+/** One user in a WHO reply. */
+export interface WhoRow {
+	/** The channel the reply is about, or "*". */
+	channel: string;
+	user: string;
+	host: string;
+	nick: string;
+	/** H or G (here or gone), then B for a bot, * for an operator, and channel rank prefixes. */
+	flags: string;
+	account?: string;
+	realname: string;
+}
+
+/** A WHOX request: which fields to return, and the token to return with them. */
+export interface Whox {
+	fields: string;
+	token: string;
+}
+
 export interface PrivateDelivery {
 	delivered: boolean;
 	away?: string;
@@ -76,6 +99,9 @@ export interface ChannelListing {
 	topic: string;
 	modes?: string;
 	secret?: boolean;
+	/** When the channel was created and when its topic was set, in seconds (0 if unknown or unset). */
+	createdAt?: number;
+	topicAt?: number;
 }
 
 /** Sender details passed with private messages so the recipient can apply +R/+D/+T/SILENCE. */

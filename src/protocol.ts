@@ -1,5 +1,7 @@
 // IRC wire format helpers (RFC 1459 / RFC 2812 / modern.ircdocs.horse).
 
+import type { WhoRow, Whox } from "./types.ts";
+
 export const VERSION = "EdgeIRCd-0.1.0";
 export const NICKLEN = 30;
 export const CHANNELLEN = 50;
@@ -61,7 +63,7 @@ export function parse(raw: string): IrcMessage | null {
 }
 
 // Commands whose final parameter is free text; like most servers, always send it as trailing.
-const TEXT_ONLY = new Set(["QUIT", "ERROR", "NICK", "WALLOPS"]);
+const TEXT_ONLY = new Set(["QUIT", "ERROR", "NICK", "WALLOPS", "AWAY", "SETNAME"]);
 const TEXT_LAST = new Set(["PRIVMSG", "NOTICE", "TOPIC", "PART", "KICK", "PONG"]);
 const NO_TRAIL = new Set(["004", "005", "324", "329", "333", "341"]);
 
@@ -78,6 +80,64 @@ export function fmt(prefix: string | undefined, command: string, ...params: stri
 		else out += ` ${p}`;
 	});
 	return out;
+}
+
+/** Put message tags (`tags`, without the leading @) on a line, ahead of any it already has. */
+export function withTags(tags: string, line: string): string {
+	if (!tags) return line;
+	return line.startsWith("@") ? `@${tags};${line.slice(1)}` : `@${tags} ${line}`;
+}
+
+// Everyone a line goes to is sent the same text; each client's gateway decides whether its
+// client gets it (see Gateway.shape). These mark a line for the gateway and never reach a client.
+/** A line only for clients that negotiated all of these capabilities (comma-separated). */
+export const onlyWith = (caps: string, line: string) => withTags(`$c=${caps}`, line);
+/** A line only for clients that negotiated none of these capabilities. */
+export const onlyWithout = (caps: string, line: string) => withTags(`$n=${caps}`, line);
+
+/** The longest tag section a client may send, counting the leading @ and the space after it. */
+export const MAX_CLIENT_TAGS = 4096;
+
+/** The client-only tags (`+name`) of a message, as they were sent, ready to relay. */
+export function clientTags(tags: Record<string, string>): string {
+	const out: string[] = [];
+	for (const [k, v] of Object.entries(tags)) if (k.startsWith("+") && k.length > 1) out.push(v === "" ? k : `${k}=${v}`);
+	return out.join(";");
+}
+
+/** Parse the second parameter of a WHOX request, `%fields[,token]`. */
+export function parseWhox(arg: string | undefined): Whox | undefined {
+	if (!arg?.startsWith("%")) return undefined;
+	const [fields, token = ""] = arg.slice(1).split(",");
+	return { fields, token: /^\d{1,3}$/.test(token) ? token : "0" };
+}
+
+/** One WHO reply: 352, or 354 with the requested fields in WHOX's fixed order. */
+export function whoLine(server: string, to: string, r: WhoRow, whox?: Whox): string {
+	if (!whox) return fmt(server, "352", to, r.channel, r.user, r.host, server, r.nick, r.flags, `0 ${r.realname}`);
+	const values: Record<string, string> = {
+		t: whox.token, c: r.channel, u: r.user, i: "255.255.255.255", h: r.host, s: server, n: r.nick, f: r.flags,
+		d: "0", l: "0", a: r.account || "0", o: "n/a", r: r.realname,
+	};
+	return fmt(server, "354", to, ...[..."tcuihsnfdlaor"].filter((f) => whox.fields.includes(f)).map((f) => values[f]));
+}
+
+/** Whether a WHO mask matches a user: against the nick, nick!user@host, host or real name. */
+export function whoMatches(mask: string, u: { nick: string; user: string; host: string; realname: string }): boolean {
+	return [u.nick, `${u.nick}!${u.user}@${u.host}`, u.host, u.realname].some((v) => matchMask(mask, v));
+}
+
+/**
+ * Cut a line (without its tags or CRLF) to the 510 bytes IRC allows, between characters.
+ * A message is cut when it is relayed, since that is when the sender's prefix is added.
+ */
+export function clip(line: string, max = 510): string {
+	if (line.length * 3 <= max) return line;
+	const bytes = new TextEncoder().encode(line);
+	if (bytes.length <= max) return line;
+	let end = max;
+	while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--; // not in the middle of a character
+	return new TextDecoder().decode(bytes.subarray(0, end));
 }
 
 /** RFC 1459 casemapping: A-Z[]\~ fold to a-z{}|^ */
@@ -138,6 +198,20 @@ export function chunkWords(words: string[], budget = 400): string[] {
 }
 
 /**
+ * Decode one line from a client. The network is UTF-8 only (UTF8ONLY): a line that isn't
+ * valid UTF-8 comes back starting with a NUL, which no real line can start with, so the
+ * session can refuse it by name instead of passing on a mangled copy.
+ */
+export function decodeLine(bytes: Uint8Array): string {
+	try {
+		return strictUtf8.decode(bytes).replace(/^\0+/, "");
+	} catch {
+		return `\0${new TextDecoder().decode(bytes)}`;
+	}
+}
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+
+/**
  * Incrementally split a byte stream into lines, yielding every complete line
  * from each read together (so one network read becomes one batch).
  */
@@ -146,20 +220,29 @@ export async function* readLineBatches(
 	maxLine = 16 * 1024,
 ): AsyncGenerator<string[]> {
 	const reader = stream.getReader();
-	const decoder = new TextDecoder();
-	let buf = "";
+	let rest: Uint8Array = new Uint8Array(0);
 	try {
 		while (true) {
 			const { value, done } = await reader.read();
 			if (done) break;
-			buf += decoder.decode(value, { stream: true });
-			const parts = buf.split("\n");
-			buf = parts.pop()!;
-			const lines = parts.map((l) => l.replace(/\r$/, "")).filter(Boolean);
-			if (lines.length) yield lines;
-			if (buf.length > maxLine) throw new Error("Line too long");
+			let data = value;
+			if (rest.length) {
+				data = new Uint8Array(rest.length + value.length);
+				data.set(rest);
+				data.set(value, rest.length);
+			}
+			const lines: string[] = [];
+			let start = 0;
+			for (let nl = data.indexOf(10, start); nl !== -1; nl = data.indexOf(10, start)) {
+				const end = nl > start && data[nl - 1] === 13 ? nl - 1 : nl;
+				if (end > start) lines.push(decodeLine(data.subarray(start, end)));
+				start = nl + 1;
+			}
+			rest = data.slice(start);
+			if (lines.length) yield lines.filter(Boolean);
+			if (rest.length > maxLine) throw new Error("Line too long");
 		}
-		const tail = (buf + decoder.decode()).replace(/\r$/, "");
+		const tail = decodeLine(rest[rest.length - 1] === 13 ? rest.subarray(0, -1) : rest);
 		if (tail) yield [tail];
 	} finally {
 		reader.releaseLock();

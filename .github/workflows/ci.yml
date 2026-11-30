@@ -1,0 +1,87 @@
+# Checks every push to main and every pull request.
+#
+# The jobs run on cf-actions runners: GitHub Actions jobs in Cloudflare Containers, on our own
+# Cloudflare account (https://github.com/MattieTK/cf-actions). Those only serve private
+# repositories that have the cf-actions GitHub App installed. To move the jobs to
+# GitHub-hosted runners without editing this file, set the repository variable CI_RUNNER to
+# `ubuntu-latest`.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CF_SEND_TELEMETRY: "false"
+  NODE_VERSION: 26
+
+jobs:
+  check:
+    name: Typecheck, unit tests, build
+    runs-on: ${{ vars.CI_RUNNER || 'cf-2cpu' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:unit
+      # Builds the Worker and validates the result. Uploads nothing and needs no credentials.
+      - name: Build (deploy dry run)
+        run: npm run deploy -- --dry-run
+
+  integration:
+    name: Integration tests
+    runs-on: ${{ vars.CI_RUNNER || 'cf-2cpu' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      # With no .env, `cf dev` uses its test operator login and cloak key, which is what
+      # these suites log in with.
+      - name: Start the dev server
+        run: |
+          nohup npx cf dev -- --host 127.0.0.1 --port 5173 --strictPort > dev.log 2>&1 &
+          timeout 120 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/6667) 2>/dev/null; do sleep 0.5; done'
+          timeout 60 bash -c 'until curl -sf -o /dev/null http://127.0.0.1:5173/; do sleep 0.5; done'
+      - run: npm run smoke
+      - run: npm run test:features
+      - run: npm run test:sockets
+      - run: npm run test:email
+      - run: npm run test:security
+      - name: Server log
+        if: failure()
+        run: tail -n 200 dev.log
+
+  irctest:
+    name: irctest protocol suite
+    runs-on: ${{ vars.CI_RUNNER || 'cf-2cpu' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      # Starts its own server, with the settings irctest expects (scripts/irctest.sh).
+      - run: npm run test:irctest
+      - name: Server log
+        if: failure()
+        run: tail -n 200 .irctest/server.log .irctest/fresh.log || true

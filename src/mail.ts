@@ -56,7 +56,9 @@ const ERRORS: Record<string, string> = {
 };
 
 export async function sendMail(env: Env, to: string, mail: Mail): Promise<{ ok: true } | { ok: false; error: string }> {
-	if (!mailEnabled(env)) return { ok: false, error: "Email is not enabled on this network." };
+	// The binding is only declared when EMAIL_FROM is set (cloudflare.config.ts).
+	const mailer = (env as { EMAIL?: SendEmail }).EMAIL;
+	if (!mailEnabled(env) || !mailer) return { ok: false, error: "Email is not enabled on this network." };
 	const network = env.NETWORK_NAME;
 	const text = [...mail.lines, "", `-- ${network} NickServ (${env.SERVER_NAME})`].join("\n");
 	const html =
@@ -66,7 +68,7 @@ export async function sendMail(env: Env, to: string, mail: Mail): Promise<{ ok: 
 			.join("") +
 		`<p style="margin:16px 0 0;color:#77736b;font-size:13px">${escapeHtml(network)} NickServ · ${escapeHtml(env.SERVER_NAME)}</p></div>`;
 	try {
-		await env.EMAIL.send({
+		await mailer.send({
 			to,
 			from: { email: env.EMAIL_FROM, name: `${network} NickServ` },
 			subject: `[${network}] ${mail.subject}`,

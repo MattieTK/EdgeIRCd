@@ -1,5 +1,5 @@
 import { attachChannel, attachSession, Gateway } from "./gateway.ts";
-import { readLineBatches } from "./protocol.ts";
+import { decodeLine, readLineBatches } from "./protocol.ts";
 import { type ByteChannel, currentCertificate, looksLikeTls, plainChannel, tlsChannel } from "./tls.ts";
 import { webClientHtml } from "./webclient.ts";
 
@@ -96,10 +96,10 @@ export default {
 	/** IRCv3 WebSocket transport at /ws, plus a tiny web client at /. */
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
-		if (url.pathname === "/ws") {
-			if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-				return new Response("Expected a WebSocket upgrade", { status: 426 });
-			}
+		const upgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+		// IRC over WebSocket is at /ws; a client that asks for an upgrade at / gets it there too.
+		if (url.pathname === "/ws" || (url.pathname === "/" && upgrade)) {
+			if (!upgrade) return new Response("Expected a WebSocket upgrade", { status: 426 });
 			return webSocketClient(request, env, url);
 		}
 		if (url.pathname === "/") {
@@ -123,7 +123,13 @@ async function webSocketClient(request: Request, env: Env, url: URL): Promise<Re
 		secure: url.protocol === "https:" ? "WebSocket over TLS" : undefined,
 	});
 	const { 0: client, 1: ws } = new WebSocketPair();
+	ws.binaryType = "arraybuffer";
 	ws.accept();
+	// The client picks the framing with a subprotocol: text messages (the default) or binary ones.
+	const offered = request.headers.get("Sec-WebSocket-Protocol")?.split(",").map((p) => p.trim()) ?? [];
+	const protocol = offered.find((p) => p === "text.ircv3.net" || p === "binary.ircv3.net");
+	const binary = protocol === "binary.ircv3.net";
+	const encoder = new TextEncoder();
 	let closed = false;
 	const gateway = new Gateway(
 		env.SERVER_NAME,
@@ -132,7 +138,7 @@ async function webSocketClient(request: Request, env: Env, url: URL): Promise<Re
 			write: (lines) => {
 				if (closed) return true;
 				try {
-					for (const l of lines) ws.send(l);
+					for (const l of lines) ws.send(binary ? encoder.encode(l) : l);
 				} catch {
 					gateway.clientGone("Write error");
 				}
@@ -151,16 +157,15 @@ async function webSocketClient(request: Request, env: Env, url: URL): Promise<Re
 		undefined,
 		channelSockets(env, session.stub),
 	);
-	const decoder = new TextDecoder();
 	ws.addEventListener("message", (ev) => {
-		const data = typeof ev.data === "string" ? ev.data : decoder.decode(ev.data as ArrayBuffer);
+		// A text message is UTF-8 by definition; a binary one is checked like a line from a TCP client.
+		const data = typeof ev.data === "string" ? ev.data : decodeLine(new Uint8Array(ev.data as ArrayBuffer));
 		gateway.fromClient(data.split(/\r?\n/).filter(Boolean));
 	});
 	ws.addEventListener("close", () => gateway.clientGone("Connection closed"));
 	ws.addEventListener("error", () => gateway.clientGone("Connection error"));
 
-	const protocol = request.headers.get("Sec-WebSocket-Protocol")?.split(",").map((p) => p.trim());
 	const headers = new Headers();
-	if (protocol?.includes("text.ircv3.net")) headers.set("Sec-WebSocket-Protocol", "text.ircv3.net");
+	if (protocol) headers.set("Sec-WebSocket-Protocol", protocol);
 	return new Response(null, { status: 101, webSocket: client, headers });
 }

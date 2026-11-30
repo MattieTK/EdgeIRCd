@@ -11,6 +11,10 @@ using the new **inbound TCP** support for Workers (public beta, Nov 2026).
 both), or open the web client at https://edgeirc.tk.gg (IRCv3 WebSocket at `wss://edgeirc.tk.gg/ws`).
 https://webirc.tk.gg serves the same thing.
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/MattieTK/EdgeIRCd)
+
+The button deploys your own copy; see [Deploy with the button](#deploy-with-the-button).
+
 No single process holds the whole network. Each connection is a Durable Object, and so is each channel.
 Both kinds are created on demand near the people using them.
 
@@ -69,6 +73,14 @@ Both kinds are created on demand near the people using them.
   a thousand costs the channel one request, not a thousand, and wakes none of the members'
   sessions. The gateway applies what the session used to: it drops channel messages for
   deaf users (`+d`) and adds `server-time` tags.
+- **One line for everyone; each gateway fits it to its client.** Clients negotiate
+  different IRCv3 capabilities, so the same event looks different to each: with or without
+  tags, a JOIN with or without the account, an AWAY line or nothing. A channel doesn't
+  track what its members negotiated. It sends everyone the same line carrying every tag,
+  and each gateway keeps the tags, and the lines, its own client asked for.
+- **Replies stay in order.** A gateway answers a client's PING itself, but only after the
+  session has finished the commands sent before it, since clients use PING to tell when
+  the server has caught up. An idle connection's PING still wakes nothing.
 - **The sockets are a shortcut, not the source of truth.** Membership lives in the
   channel's SQLite roster. A member with no socket is reached by calling `deliver(lines)`
   on its session, batched per recipient (everything from one turn, and up to 50ms of lines
@@ -121,8 +133,7 @@ Both kinds are created on demand near the people using them.
 
 ```sh
 npm install
-npm run dev               # Vite + workerd: HTTP on :5173, raw IRC/TCP on :6667
-cp .env.example .env      # settings and secrets: hostnames, oper login, cloak key
+npm run dev               # Vite + workerd: HTTP on :5173, raw IRC/TCP on :6667 (no .env needed)
 npm run smoke             # end-to-end test: 2 TCP clients + 1 WebSocket client
 npm run test:features     # ranks, bans, services, SASL, opers, G-lines, WATCH, ...
 npm run test:email        # NickServ email: CONFIRM, SET EMAIL, RESETPASS
@@ -130,7 +141,26 @@ npm run test:gateway      # TLS, flood control, keepalive, ping timeout, hiberna
 npm run test:sockets      # channel delivery over the gateways' WebSockets to channels
 npm run test:unit         # the gateway's handling of channel sockets, against fakes (no server needed)
 npm run test:security     # regression tests for security fixes (~90 s; needs `cf dev`, see the script's header)
+npm run test:irctest      # the irctest protocol suite, against a throwaway server it starts itself (~4 min)
 ```
+
+`test:irctest` runs [irctest](https://github.com/progval/irctest), the test suite IRC servers
+share, with a controller for EdgeIRCd (`scripts/irctest/edgeircd.py`). It doesn't use your dev
+server or your `.env`: it copies the checkout into `.irctest/`, starts `cf dev` there with the
+operator login and server name irctest expects, and stops it afterwards. It needs git, rsync
+and uv (or Python 3.10+), and ports 6667 and 5199 free. The tests it skips are for IRCv3 drafts
+the server doesn't implement, a server password, and ASCII casemapping.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request, as three
+jobs: the typecheck, the unit tests and a build; the end-to-end suites against `cf dev`
+(all of the above except `test:gateway`, which needs a TLS certificate); and irctest.
+
+The jobs run on [cf-actions](https://github.com/MattieTK/cf-actions) runners (`cf-2cpu`),
+which are GitHub Actions jobs in Cloudflare Containers on your own account. They serve only
+private repositories that have the cf-actions GitHub App installed. To run the jobs on
+GitHub-hosted runners instead, set the repository variable `CI_RUNNER` to `ubuntu-latest`.
 
 Locally, `cf dev` simulates the email binding: nothing is actually sent, and each message is
 written to `.cloudflare/tmp/email/*/email-text/` (and `email-html/`), with its path printed in the dev log.
@@ -144,13 +174,37 @@ The smoke test takes arguments for another host: `node scripts/smoke.mjs <host> 
 
 ## Deploy
 
+### Deploy with the button
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/MattieTK/EdgeIRCd)
+
+The button copies this repository into your GitHub or GitLab account, then builds and deploys it
+with Workers Builds. It asks for three secrets, the active lines of `.env.example`:
+
+- `CLOAK_KEY`: required. Use the output of `openssl rand -hex 32`. The server refuses every
+  connection without it.
+- `OPERS`: optional, for example `admin:<long random password>:netadmin`.
+- `CLOUDFLARE_DNS_TOKEN`: optional, only for TLS on raw IRC connections (see [TLS](#tls)).
+
+What you get is the web client and the WebSocket endpoint on the Worker's `workers.dev` address,
+with the default names (`ExampleNet`, `irc.example.com`) and email off. To change those, add the
+settings in the table below as build variables (the Worker's **Settings > Build > Build variables
+and secrets**) and deploy again. A build has no `.env`, so the config reads them from there.
+Connections from IRC clients need a Spectrum app as well, described below.
+
+The account needs the Workers Paid plan: the config raises the CPU time and subrequest limits,
+which the Free plan doesn't allow.
+
+### Deploy from your machine
+
 ```sh
 cp .env.example .env    # then edit it
 npm run deploy          # cf deploy, with the secrets from .env
 ```
 
 `cloudflare.config.ts` holds nothing specific to one deployment. Everything that is yours goes in
-one file, `.env`, which git ignores. The config reads these settings from it:
+one file, `.env`, which git ignores. The config reads these settings from it, or from environment
+variables of the same names, which win:
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
@@ -159,10 +213,12 @@ one file, `.env`, which git ignores. The config reads these settings from it:
 | `SERVER_NAME` | The IRC server's name: the hostname IRC clients connect to, and the name on the TLS certificate | `irc.example.com` |
 | `WEB_DOMAINS` | Hostnames for the web client and WebSocket endpoint, separated by commas | none |
 | `NETWORK_NAME` | The network's name | `ExampleNet` |
-| `EMAIL_FROM` | The address NickServ sends from; empty turns email off | empty |
+| `SERVER_INFO` | One line about the server, shown in `WHOIS` and `LINKS` | `<network> on Cloudflare's network` |
+| `EMAIL_FROM` | The address NickServ sends from; empty turns email off | empty (under `cf dev`, a test address) |
 | `MOTD`, `ADMIN_INFO`, `RULES` | Text for `MOTD`, `ADMIN` and `RULES`, several lines each | generic text that names the network |
 
-The same file holds the secrets. `cf dev` reads them from it, and `npm run deploy`
+The same file holds the secrets. `cf dev` reads them from it, and falls back to test values for
+`OPERS` and `CLOAK_KEY` when they are missing; a deployed server never does. `npm run deploy`
 (`scripts/deploy.mjs`) uploads them and nothing else from the file. Don't pass `.env` to
 `cf deploy --secrets-file` yourself: that uploads every line of it as a secret. The secrets are:
 
@@ -306,7 +362,7 @@ USERMODES, CHANMODES, RANKS, EXTBANS, SNOMASKS, OPERCMDS, OPERCLASSES, NICKSERV,
 - Opers have a class, lowest to highest: `locop`, `globop`, `admin`, `services-admin`, `netadmin`. `/HELP OPERCLASSES` shows each class's privileges.
 - There are two ways to become an oper:
   1. **Oper blocks** in the `OPERS` secret, for example `admin:<password>:netadmin[:user@host-mask]`.
-     It goes in `.env`; `.env.example` has one for local testing.
+     It goes in `.env`. Without one, `cf dev` uses `admin:change-me-please:netadmin`.
   2. **Registered sysops**: a netadmin runs `/OS OPER ADD <account> <class>`. That user can then
      `/OPER <account> <their NickServ password>`. `/OS OPER DEL <account>` removes the grant and takes
      operator status from every connection that is using it. Changing a grant's class does the same.
@@ -322,19 +378,33 @@ USERMODES, CHANMODES, RANKS, EXTBANS, SNOMASKS, OPERCMDS, OPERCLASSES, NICKSERV,
   `CLOAK_KEY` secret, so it can't be worked back to the address.
 
 **Other commands**
-- Channels and messaging: JOIN, PART, CYCLE, TOPIC, NAMES, KICK, INVITE, KNOCK, LIST (filters `>n`, `<n` and masks), PRIVMSG and NOTICE.
-- Lookups: WHO (by channel or mask), WHOIS (with 307/313/330/335/378/379), WHOWAS, USERHOST, ISON.
+- Channels and messaging: JOIN, PART, CYCLE, TOPIC, NAMES, KICK, INVITE (with no parameters, lists your invitations), KNOCK, PRIVMSG, NOTICE and TAGMSG.
+- LIST, filtered by user count (`>n`, `<n`), minutes since creation (`C<n`, `C>n`) or since the topic was set (`T<n`, `T>n`), and masks (`mask`, `!mask`).
+- Lookups: WHO by channel or mask, with WHOX (`WHO #chan %tcuhnfar,42`); WHOIS (with 307/313/330/335/378/379); WHOWAS; USERHOST; ISON.
 - Presence and filtering: WATCH, MONITOR, SILENCE, AWAY, SETNAME.
 - Server info: MOTD, RULES, ADMIN, INFO, LINKS, MAP, LUSERS, VERSION, TIME.
-- IRCv3 caps: `sasl`, `server-time`, `echo-message`, `multi-prefix` and `userhost-in-names`.
+
+**IRCv3**
+- Capabilities: `account-notify`, `account-tag`, `away-notify`, `batch`, `cap-notify`, `chghost`,
+  `echo-message`, `extended-join`, `extended-monitor`, `invite-notify`, `labeled-response`,
+  `message-tags` (client-only tags, `msgid`, TAGMSG), `multi-prefix`, `sasl`, `server-time`,
+  `setname`, `standard-replies` and `userhost-in-names`.
+- SASL 3.2 with PLAIN and SCRAM-SHA-256, before or after registration, and re-authentication.
+- `UTF8ONLY`: a line that isn't valid UTF-8 is refused with `FAIL <command> INVALID_UTF8`, not passed on mangled.
+- Bot mode (`+B`, the `BOT` token, the `bot` tag), WHOX, `ACCOUNTEXTBAN` and `TARGMAX`.
+- The WebSocket transport, with the `text.ircv3.net` and `binary.ircv3.net` subprotocols.
 
 **Server behaviour**: RFC 1459 casemapping, a full `ISUPPORT` (005), a token-bucket flood limit
-(burst 20, 4 lines/s; opers are exempt), a 1 MiB SendQ cap and ping timeouts. A connection has
+(burst 20, 4 lines/s; opers are exempt), a 1 MiB SendQ cap and ping timeouts. Messages are cut
+to the 512 bytes IRC allows when they are relayed. A connection has
 60 seconds to register (NICK and USER, plus any CAP/SASL exchange). Until it has, it can't be
 messaged or invited, and a Z-lined address is refused as soon as it sends NICK.
 
 **Not implemented yet**: `+f`/`+j` flood modes, spamfilter, `+H` channel history, vhost blocks,
-TLS-only mode `+z`, and server linking. A network built from Durable Objects has no separate servers to link.
+TLS-only mode `+z`, a server password, and server linking. A network built from Durable Objects
+has no separate servers to link. Of IRCv3, the specifications that are still drafts: chat
+history, read markers, multiline messages, message redaction, metadata, channel rename and
+account registration.
 
 ## Layout
 
@@ -362,7 +432,10 @@ scripts/features.mjs   end-to-end test (ranks, services, opers and other feature
 scripts/email.mjs      end-to-end test (NickServ email, using cf dev's simulated sends)
 scripts/gateway.mjs    end-to-end test (TLS, flood control, keepalive, hibernation, nick protection; ~3 min)
 scripts/sockets.mjs    end-to-end test (channel sockets: ordering, NICK/QUIT, KICK, PART, deaf mode, server-time)
-scripts/gateway-unit.mjs  unit test of the gateway's channel sockets (resets, refusals, silent sockets)
+scripts/gateway-unit.mjs  unit test of the gateway (channel sockets, PING ordering, fitting lines to a client's capabilities)
+scripts/irctest.sh     runs the irctest protocol suite against a throwaway server
+scripts/irctest/edgeircd.py  the irctest controller for EdgeIRCd
+.github/workflows/ci.yml  CI: typecheck, unit tests, build, end-to-end suites, irctest
 ```
 
 ## License
